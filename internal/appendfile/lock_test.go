@@ -13,27 +13,55 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/internal/appendfile"
 )
 
-// TestLock_ExcludesOtherHandlesUntilClosed checks that the lock is exclusive
-// across independent handles to the same file, fails fast with ErrLocked
-// instead of blocking, and is released when the holder closes its handle.
-func TestLock_ExcludesOtherHandlesUntilClosed(t *testing.T) {
+type otherHandle int
+
+const (
+	noOtherHandle otherHandle = iota
+	otherHandleLocked
+	otherHandleClosed
+)
+
+func TestLock(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), fileName)
-	holder := openReadWrite(t, path)
-	contender := openReadWrite(t, path)
+	tests := []struct {
+		name    string
+		other   otherHandle
+		wantErr error
+	}{
+		{name: "unlocked file", other: noOtherHandle},
+		{name: "locked by another handle", other: otherHandleLocked, wantErr: appendfile.ErrLocked},
+		{name: "released when the other handle closes", other: otherHandleClosed},
+	}
 
-	if err := appendfile.Lock(holder); err != nil {
-		t.Fatalf("Lock(holder) = %v, want nil", err)
-	}
-	if diff := cmp.Diff(appendfile.ErrLocked, appendfile.Lock(contender), cmpopts.EquateErrors()); diff != "" {
-		t.Errorf("Lock(contender) while held mismatch (-want +got):\n%s", diff)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), fileName)
+			arrangeOtherHandle(t, path, tc.other)
 
-	if err := holder.Close(); err != nil {
-		t.Fatalf("closing holder: %v", err)
+			err := appendfile.Lock(openReadWrite(t, path))
+
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Lock(%q) error mismatch (-want +got):\n%s", path, diff)
+			}
+		})
 	}
-	if err := appendfile.Lock(contender); err != nil {
-		t.Errorf("Lock(contender) after holder closed = %v, want nil", err)
+}
+
+func arrangeOtherHandle(t *testing.T, path string, state otherHandle) {
+	t.Helper()
+	if state == noOtherHandle {
+		return
+	}
+	other := openReadWrite(t, path)
+	if err := appendfile.Lock(other); err != nil {
+		t.Fatalf("Lock(other) = %v, want nil", err)
+	}
+	if state != otherHandleClosed {
+		return
+	}
+	if err := other.Close(); err != nil {
+		t.Fatalf("closing other handle: %v", err)
 	}
 }
 
@@ -43,6 +71,6 @@ func openReadWrite(t *testing.T, path string) *os.File {
 	if err != nil {
 		t.Fatalf("OpenReadWrite(%q) = %v, want nil", path, err)
 	}
-	t.Cleanup(func() { _ = f.Close() }) // second Close after an explicit one is harmless
+	t.Cleanup(func() { _ = f.Close() })
 	return f
 }

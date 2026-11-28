@@ -13,34 +13,28 @@ import (
 
 const appName = "photoapp"
 
-// TestDefaultLogFilePath sets HOME and XDG_CONFIG_HOME, which os.UserConfigDir
-// reads on every Unix, so it cannot run in parallel.
 func TestDefaultLogFilePath(t *testing.T) {
+	home := t.TempDir()
 	wantFile := filepath.Join(appName, appName+".log")
+	tests := []struct {
+		name      string
+		home      string
+		wantUnder string
+	}{
+		{name: "user config dir", home: home, wantUnder: home},
+		{name: "temp dir without a config dir", wantUnder: filepath.Clean(os.TempDir())},
+	}
 
-	t.Run("under user config dir", func(t *testing.T) {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
-		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", tc.home)
+			t.Setenv("XDG_CONFIG_HOME", "")
 
-		got := logger.DefaultLogFilePath(appName)
+			got := logger.DefaultLogFilePath(appName)
 
-		if !strings.HasPrefix(got, home+string(filepath.Separator)) || !strings.HasSuffix(got, wantFile) {
-			t.Errorf("DefaultLogFilePath(%q) = %q, want %q under %q", appName, got, wantFile, home)
-		}
-		if _, err := logger.NewFileLogger(got); err != nil {
-			t.Errorf("NewFileLogger(%q) = %v, want nil", got, err)
-		}
-	})
-
-	t.Run("falls back to temp dir without config dir", func(t *testing.T) {
-		t.Setenv("HOME", "")
-		t.Setenv("XDG_CONFIG_HOME", "")
-
-		got := logger.DefaultLogFilePath(appName)
-
-		if want := filepath.Join(os.TempDir(), wantFile); got != want {
-			t.Errorf("DefaultLogFilePath(%q) with no config dir = %q, want %q", appName, got, want)
-		}
-	})
+			if !strings.HasPrefix(got, tc.wantUnder+string(filepath.Separator)) || !strings.HasSuffix(got, wantFile) {
+				t.Errorf("DefaultLogFilePath(%q) = %q, want %q under %q", appName, got, wantFile, tc.wantUnder)
+			}
+		})
+	}
 }

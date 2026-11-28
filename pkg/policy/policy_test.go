@@ -59,32 +59,39 @@ func TestRetryPolicyLookup(t *testing.T) {
 	}
 }
 
-// TestDefaultRetryPolicyBoundsRetries pins the safety properties of the
-// default policy rather than its exact durations: every tier is configured,
-// the bounded tier caps L2 retries, and backoffs never exceed their maximum.
-func TestDefaultRetryPolicyBoundsRetries(t *testing.T) {
+func TestDefaultRetryPolicy(t *testing.T) {
 	t.Parallel()
+	const unknownTier policy.ErrorTier = 99
+	tests := []struct {
+		name           string
+		tier           policy.ErrorTier
+		wantConfigured bool
+		wantRetryCap   bool
+	}{
+		{name: "terminal", tier: policy.TierTerminal, wantConfigured: true},
+		{name: "short transient", tier: policy.TierShortTransient, wantConfigured: true},
+		{name: "short rate limit", tier: policy.TierShortRateLimit, wantConfigured: true},
+		{name: "long bounded", tier: policy.TierLongTransientBounded, wantConfigured: true, wantRetryCap: true},
+		{name: "long infinite", tier: policy.TierLongTransientInfinite, wantConfigured: true},
+		{name: "unknown tier", tier: unknownTier},
+	}
 
-	p := policy.DefaultRetryPolicy()
-	tiers := []policy.ErrorTier{
-		policy.TierTerminal,
-		policy.TierShortTransient,
-		policy.TierShortRateLimit,
-		policy.TierLongTransientBounded,
-		policy.TierLongTransientInfinite,
-	}
-	for _, tier := range tiers {
-		tp, ok := p.Tiers[tier]
-		if !ok {
-			t.Errorf("DefaultRetryPolicy().Tiers[%v] missing", tier)
-			continue
-		}
-		if tp.L2BaseBackoff > tp.L2MaxBackoff {
-			t.Errorf("DefaultRetryPolicy() tier %v: L2BaseBackoff %v > L2MaxBackoff %v", tier, tp.L2BaseBackoff, tp.L2MaxBackoff)
-		}
-	}
-	if got := p.Lookup(policy.TierLongTransientBounded).L2MaxRetries; got <= 0 {
-		t.Errorf("DefaultRetryPolicy().Lookup(TierLongTransientBounded).L2MaxRetries = %d, want > 0", got)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, gotConfigured := policy.DefaultRetryPolicy().Tiers[tc.tier]
+
+			if gotConfigured != tc.wantConfigured {
+				t.Errorf("DefaultRetryPolicy().Tiers[%v] configured = %t, want %t", tc.tier, gotConfigured, tc.wantConfigured)
+			}
+			if gotRetryCap := got.L2MaxRetries > 0; gotRetryCap != tc.wantRetryCap {
+				t.Errorf("DefaultRetryPolicy().Tiers[%v].L2MaxRetries = %d, want capped = %t", tc.tier, got.L2MaxRetries, tc.wantRetryCap)
+			}
+			if got.L2BaseBackoff > got.L2MaxBackoff {
+				t.Errorf("DefaultRetryPolicy().Tiers[%v]: L2BaseBackoff %v > L2MaxBackoff %v", tc.tier, got.L2BaseBackoff, got.L2MaxBackoff)
+			}
+		})
 	}
 }
 
@@ -136,8 +143,6 @@ func TestTierCode(t *testing.T) {
 	}
 }
 
-// TestDefaultCodeToTierRoundTrip checks that every retryable tier survives the
-// Tier -> Code -> Tier round trip the orchestrator relies on.
 func TestDefaultCodeToTierRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -228,14 +233,6 @@ func TestClassification(t *testing.T) {
 	}
 }
 
-func TestWithCodeNil(t *testing.T) {
-	t.Parallel()
-
-	if got := policy.WithCode(codes.Unavailable, nil); got != nil {
-		t.Errorf("WithCode(Unavailable, nil) = %v, want nil", got)
-	}
-}
-
 func TestWithCodeRecodePreservesInnerError(t *testing.T) {
 	t.Parallel()
 
@@ -296,12 +293,27 @@ func TestCodedErrorIs(t *testing.T) {
 	}
 }
 
-func TestCodedErrorMessageKeepsCause(t *testing.T) {
+func TestWithCodeMessage(t *testing.T) {
 	t.Parallel()
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "keeps the cause", err: errPlain, want: "Unavailable: plain failure"},
+		{name: "replaces an earlier code", err: policy.WithCode(codes.Internal, errPlain), want: "Unavailable: plain failure"},
+		{name: "nil stays nil", want: "<nil>"},
+	}
 
-	err := policy.WithCode(codes.Unavailable, errPlain)
-	want := codes.Unavailable.String() + ": " + errPlain.Error()
-	if got := err.Error(); got != want {
-		t.Errorf("WithCode(Unavailable, %v).Error() = %q, want %q", errPlain, got, want)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := fmt.Sprint(policy.WithCode(codes.Unavailable, tc.err))
+
+			if got != tc.want {
+				t.Errorf("WithCode(Unavailable, %v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
 	}
 }

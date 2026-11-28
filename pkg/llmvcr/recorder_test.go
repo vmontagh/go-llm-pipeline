@@ -95,37 +95,6 @@ func TestNew_UnknownMode(t *testing.T) {
 	}
 }
 
-func TestRecord_RedactsSecretsBeforeWrite(t *testing.T) {
-	t.Parallel()
-	srv := newJSONServer(t, `{"ok":true,"echo":"`+fakeGoogleKey+`"}`)
-	cassettePath := filepath.Join(t.TempDir(), "secrets")
-
-	rec, err := llmvcr.New(cassettePath, llmvcr.ModeRecordOnce)
-	if err != nil {
-		t.Fatalf("New() = %v", err)
-	}
-
-	reqBody := `{"api_key":"` + fakeOpenAIKey + `","prompt":"hi"}`
-	header := http.Header{}
-	header.Set("Authorization", fakeBearerToken)
-	header.Set("X-Goog-Api-Key", fakeGoogleKey)
-	doPOST(t, rec.HTTPClient(), srv.URL+"/v1/chat?key="+fakeGoogleKey, reqBody, header)
-
-	if err := rec.Stop(); err != nil {
-		t.Fatalf("Stop() = %v", err)
-	}
-
-	got := readCassette(t, cassettePath+".yaml")
-	for _, secret := range []string{fakeBearerToken, fakeOpenAIKey, fakeGoogleKey} {
-		if strings.Contains(got, secret) {
-			t.Errorf("cassette contains unredacted secret %q:\n%s", secret, got)
-		}
-	}
-	if !strings.Contains(got, "REDACTED") {
-		t.Errorf("cassette missing REDACTED placeholder:\n%s", got)
-	}
-}
-
 func TestRecord_PrettyJSON(t *testing.T) {
 	t.Parallel()
 	const prettyMarker = "\"response\": \"compact\""
@@ -380,67 +349,92 @@ func TestDefaultMatcher(t *testing.T) {
 	}
 }
 
-func TestWithAdditionalScrubRules(t *testing.T) {
-	t.Parallel()
-	srv := newJSONServer(t, `{"a":"topsecret-value","b":"classified-value"}`)
-	cassettePath := filepath.Join(t.TempDir(), "extra")
-
-	// Two separate calls must both take effect (they accumulate rather than the
-	// later call replacing the earlier one).
-	ruleA := llmvcr.MustRegexpRule(`topsecret-\w+`, "REDACTED")
-	ruleB := llmvcr.MustRegexpRule(`classified-\w+`, "REDACTED")
-	rec, err := llmvcr.New(cassettePath, llmvcr.ModeRecordOnce,
-		llmvcr.WithAdditionalScrubRules(ruleA),
-		llmvcr.WithAdditionalScrubRules(ruleB),
-	)
-	if err != nil {
-		t.Fatalf("New() = %v", err)
-	}
-	doPOST(t, rec.HTTPClient(), srv.URL, `{"prompt":"hi"}`, nil)
-	if err := rec.Stop(); err != nil {
-		t.Fatalf("Stop() = %v", err)
-	}
-
-	got := readCassette(t, cassettePath+".yaml")
-	for _, secret := range []string{"topsecret-value", "classified-value"} {
-		if strings.Contains(got, secret) {
-			t.Errorf("custom scrub rule not applied for %q:\n%s", secret, got)
-		}
-	}
-}
-
-// TestRecord_RedactsCustomHeadersAndQueryParams checks that header and query
-// names registered through the options are redacted on top of the defaults.
-// The values are opaque, so only the name-based options can catch them.
-func TestRecord_RedactsCustomHeadersAndQueryParams(t *testing.T) {
+func TestRecord_Redacts(t *testing.T) {
 	t.Parallel()
 	const (
 		customHeader = "X-Session-Token"
 		customParam  = "session"
 		headerSecret = "opaque-header-value-0001"
 		paramSecret  = "opaque-query-value-0002"
+		ruleSecretA  = "topsecret-value"
+		ruleSecretB  = "classified-value"
+		okReply      = `{"ok":true}`
 	)
-	srv := newJSONServer(t, `{"ok":true}`)
-	cassettePath := filepath.Join(t.TempDir(), "custom")
+	tests := []struct {
+		name         string
+		opts         []llmvcr.Option
+		reply        string
+		query        string
+		header       http.Header
+		body         string
+		wantRedacted []string
+		wantKept     []string
+	}{
+		{
+			name:         "default secret headers, query and bodies",
+			reply:        `{"ok":true,"echo":"` + fakeGoogleKey + `"}`,
+			query:        "key=" + fakeGoogleKey,
+			header:       http.Header{"Authorization": {fakeBearerToken}, "X-Goog-Api-Key": {fakeGoogleKey}},
+			body:         `{"api_key":"` + fakeOpenAIKey + `","prompt":"hi"}`,
+			wantRedacted: []string{fakeBearerToken, fakeOpenAIKey, fakeGoogleKey},
+		},
+		{
+			name:         "registered header and query param",
+			opts:         []llmvcr.Option{llmvcr.WithRedactHeaders(customHeader), llmvcr.WithRedactQueryParams(customParam)},
+			reply:        okReply,
+			query:        customParam + "=" + paramSecret,
+			header:       http.Header{customHeader: {headerSecret}},
+			wantRedacted: []string{headerSecret, paramSecret},
+		},
+		{
+			name:     "unregistered header and query param",
+			reply:    okReply,
+			query:    customParam + "=" + paramSecret,
+			header:   http.Header{customHeader: {headerSecret}},
+			wantKept: []string{headerSecret, paramSecret},
+		},
+		{
+			name: "additional scrub rules accumulate",
+			opts: []llmvcr.Option{
+				llmvcr.WithAdditionalScrubRules(llmvcr.MustRegexpRule(`topsecret-\w+`, "REDACTED")),
+				llmvcr.WithAdditionalScrubRules(llmvcr.MustRegexpRule(`classified-\w+`, "REDACTED")),
+			},
+			reply:        `{"a":"` + ruleSecretA + `","b":"` + ruleSecretB + `"}`,
+			wantRedacted: []string{ruleSecretA, ruleSecretB},
+		},
+	}
 
-	rec, err := llmvcr.New(cassettePath, llmvcr.ModeRecordOnce,
-		llmvcr.WithRedactHeaders(customHeader),
-		llmvcr.WithRedactQueryParams(customParam),
-	)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := newJSONServer(t, tc.reply)
+
+			got := recordOnce(t, srv.URL+"/v1/chat?"+tc.query, tc.body, tc.header, tc.opts...)
+
+			for _, secret := range tc.wantRedacted {
+				if strings.Contains(got, secret) {
+					t.Errorf("cassette contains unredacted %q:\n%s", secret, got)
+				}
+			}
+			for _, kept := range tc.wantKept {
+				if !strings.Contains(got, kept) {
+					t.Errorf("cassette is missing %q:\n%s", kept, got)
+				}
+			}
+		})
+	}
+}
+
+func recordOnce(t *testing.T, u, body string, header http.Header, opts ...llmvcr.Option) string {
+	t.Helper()
+	cassettePath := filepath.Join(t.TempDir(), "cassette")
+	rec, err := llmvcr.New(cassettePath, llmvcr.ModeRecordOnce, opts...)
 	if err != nil {
 		t.Fatalf("New() = %v", err)
 	}
-	header := http.Header{}
-	header.Set(customHeader, headerSecret)
-	doPOST(t, rec.HTTPClient(), srv.URL+"/v1/chat?"+customParam+"="+paramSecret, `{}`, header)
+	doPOST(t, rec.HTTPClient(), u, body, header)
 	if err := rec.Stop(); err != nil {
 		t.Fatalf("Stop() = %v", err)
 	}
-
-	got := readCassette(t, cassettePath+".yaml")
-	for _, secret := range []string{headerSecret, paramSecret} {
-		if strings.Contains(got, secret) {
-			t.Errorf("cassette contains unredacted value %q:\n%s", secret, got)
-		}
-	}
+	return readCassette(t, cassettePath+".yaml")
 }

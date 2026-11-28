@@ -10,43 +10,37 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/pkg/vcrtest"
 )
 
-// TestStubURL_RecordThenReplay walks the documented workflow end to end: while
-// recording, StubURL serves the canned reply and Client captures it to a
-// cassette; on replay, StubURL is an unreachable placeholder and the same
-// request is answered from that cassette alone. It sets VCR_MODE and changes
-// the working directory, so it cannot run in parallel.
-func TestStubURL_RecordThenReplay(t *testing.T) {
+func TestStubURL(t *testing.T) {
 	const (
 		cassette  = "stub_roundtrip"
 		stubReply = `{"reply":"from stub"}`
 		reqBody   = `{"prompt":"hi"}`
 	)
 	t.Chdir(t.TempDir())
+	tests := []struct {
+		name            string
+		mode            string
+		wantUnreachable bool
+	}{
+		{name: "record serves the stub", mode: "record"},
+		{name: "replay uses the cassette", wantUnreachable: true},
+	}
 
-	t.Run("record", func(t *testing.T) {
-		t.Setenv(vcrtest.EnvVCRMode, "record")
-		base := vcrtest.StubURL(t, "application/json", stubReply)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(vcrtest.EnvVCRMode, tc.mode)
+			base := vcrtest.StubURL(t, "application/json", stubReply)
 
-		got := doPOST(t, vcrtest.Client(t, cassette), base+echoPath, reqBody, nil)
+			got := doPOST(t, vcrtest.Client(t, cassette), base+echoPath, reqBody, nil)
 
-		if diff := cmp.Diff(decodeJSON(t, stubReply), decodeJSON(t, got)); diff != "" {
-			t.Errorf("recorded reply from StubURL mismatch (-want +got):\n%s", diff)
-		}
-	})
-
-	t.Run("replay", func(t *testing.T) {
-		t.Setenv(vcrtest.EnvVCRMode, "")
-		base := vcrtest.StubURL(t, "application/json", stubReply)
-		if host := hostOf(t, base); !strings.HasSuffix(host, ".invalid") {
-			t.Fatalf("StubURL() on replay = %q, want an unreachable .invalid host", base)
-		}
-
-		got := doPOST(t, vcrtest.Client(t, cassette), base+echoPath, reqBody, nil)
-
-		if diff := cmp.Diff(decodeJSON(t, stubReply), decodeJSON(t, got)); diff != "" {
-			t.Errorf("replayed reply mismatch (-want +got):\n%s", diff)
-		}
-	})
+			if diff := cmp.Diff(decodeJSON(t, stubReply), decodeJSON(t, got)); diff != "" {
+				t.Errorf("reply mismatch (-want +got):\n%s", diff)
+			}
+			if gotUnreachable := strings.HasSuffix(hostOf(t, base), ".invalid"); gotUnreachable != tc.wantUnreachable {
+				t.Errorf("StubURL() = %q, unreachable = %t, want %t", base, gotUnreachable, tc.wantUnreachable)
+			}
+		})
+	}
 }
 
 func hostOf(t *testing.T, raw string) string {

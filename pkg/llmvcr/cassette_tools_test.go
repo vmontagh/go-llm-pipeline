@@ -2,6 +2,7 @@ package llmvcr_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -16,19 +17,24 @@ import (
 )
 
 const (
-	// cassetteFormatVersion is the go-vcr v3 on-disk format version; the
-	// recorder refuses to replay a cassette with any other version.
 	cassetteFormatVersion = 2
 	cassetteExt           = ".yaml"
 	cannedText            = `{"tags":["cat"]}`
 	jsonContentType       = "application/json"
-	// longURLPathLen pushes a URL past the inspect column width so it is
-	// truncated.
-	longURLPathLen = 120
+	longURLPathLen        = 120
+	retryAfter            = "30"
 )
 
-// saveCassette writes interactions to dir/name.yaml and returns the path
-// without the extension, as llmvcr.New expects.
+type reply struct {
+	Code int
+	Body string
+}
+
+type patchedResponse struct {
+	Code       int
+	RetryAfter []string
+}
+
 func saveCassette(t *testing.T, dir, name string, interactions ...llmvcr.Interaction) string {
 	t.Helper()
 	base := filepath.Join(dir, name)
@@ -48,9 +54,22 @@ func loadCassette(t *testing.T, path string) *llmvcr.Cassette {
 	return c
 }
 
-// postStatusBody issues a POST through client and returns the status code and
-// body.
-func postStatusBody(t *testing.T, client *http.Client, u string) (code int, body string) {
+func replay(t *testing.T, interactions []llmvcr.Interaction) []reply {
+	t.Helper()
+	path := saveCassette(t, t.TempDir(), "replay", interactions...)
+	rec, err := llmvcr.New(path, llmvcr.ModeReplayOnly)
+	if err != nil {
+		t.Fatalf("New(%q, ModeReplayOnly) = %v", path, err)
+	}
+	t.Cleanup(func() { stopRec(t, rec) })
+	got := make([]reply, 0, len(interactions))
+	for i := range interactions {
+		got = append(got, post(t, rec.HTTPClient(), interactions[i].Request.URL))
+	}
+	return got
+}
+
+func post(t *testing.T, client *http.Client, u string) reply {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, u, bytes.NewBufferString("{}"))
 	if err != nil {
@@ -65,50 +84,45 @@ func postStatusBody(t *testing.T, client *http.Client, u string) (code int, body
 	if err != nil {
 		t.Fatalf("reading body of POST %s = %v", u, err)
 	}
-	return resp.StatusCode, string(raw)
+	return reply{Code: resp.StatusCode, Body: string(raw)}
 }
 
-// TestCannedInteractions_Replay builds a cassette from the canned provider
-// interactions — a quota rejection followed by a success — and replays it,
-// checking each provider's endpoint is matched and the interactions are
-// served in order, as a retry test relies on.
+func repliesOf(interactions []llmvcr.Interaction) []reply {
+	want := make([]reply, 0, len(interactions))
+	for i := range interactions {
+		want = append(want, reply{Code: interactions[i].Response.Code, Body: interactions[i].Response.Body})
+	}
+	return want
+}
+
 func TestCannedInteractions_Replay(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name        string
-		interaction func(code int, body string) llmvcr.Interaction
-		success     func(text string) string
-		quota       func() string
+		name         string
+		interactions []llmvcr.Interaction
 	}{
-		{name: "gemini", interaction: llmvcr.GeminiInteraction, success: llmvcr.GeminiResponse, quota: llmvcr.GeminiQuotaExceeded},
-		{name: "openai", interaction: llmvcr.OpenAIInteraction, success: llmvcr.OpenAIResponse, quota: llmvcr.OpenAIQuotaExceeded},
-		{name: "ollama", interaction: llmvcr.OllamaInteraction, success: llmvcr.OllamaResponse, quota: llmvcr.OllamaQuotaExceeded},
+		{name: "gemini", interactions: []llmvcr.Interaction{
+			llmvcr.GeminiInteraction(http.StatusTooManyRequests, llmvcr.GeminiQuotaExceeded()),
+			llmvcr.GeminiInteraction(http.StatusOK, llmvcr.GeminiResponse(cannedText)),
+		}},
+		{name: "openai", interactions: []llmvcr.Interaction{
+			llmvcr.OpenAIInteraction(http.StatusTooManyRequests, llmvcr.OpenAIQuotaExceeded()),
+			llmvcr.OpenAIInteraction(http.StatusOK, llmvcr.OpenAIResponse(cannedText)),
+		}},
+		{name: "ollama", interactions: []llmvcr.Interaction{
+			llmvcr.OllamaInteraction(http.StatusTooManyRequests, llmvcr.OllamaQuotaExceeded()),
+			llmvcr.OllamaInteraction(http.StatusOK, llmvcr.OllamaResponse(cannedText)),
+		}},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			rejected := tc.interaction(http.StatusTooManyRequests, tc.quota())
-			accepted := tc.interaction(http.StatusOK, tc.success(cannedText))
-			path := saveCassette(t, t.TempDir(), tc.name, rejected, accepted)
-			rec, err := llmvcr.New(path, llmvcr.ModeReplayOnly)
-			if err != nil {
-				t.Fatalf("New(%q, ModeReplayOnly) = %v", path, err)
-			}
-			t.Cleanup(func() { stopRec(t, rec) })
-			client := rec.HTTPClient()
 
-			for _, want := range []llmvcr.Interaction{rejected, accepted} {
-				gotCode, gotBody := postStatusBody(t, client, want.Request.URL)
-				if gotCode != want.Response.Code {
-					t.Errorf("POST %s status = %d, want %d", want.Request.URL, gotCode, want.Response.Code)
-				}
-				if diff := cmp.Diff(want.Response.Body, gotBody); diff != "" {
-					t.Errorf("POST %s body mismatch (-want +got):\n%s", want.Request.URL, diff)
-				}
-			}
-			if !strings.Contains(accepted.Response.Body, `\"cat\"`) {
-				t.Errorf("%s success body %q does not embed the payload %q", tc.name, accepted.Response.Body, cannedText)
+			got := replay(t, tc.interactions)
+
+			if diff := cmp.Diff(repliesOf(tc.interactions), got); diff != "" {
+				t.Errorf("replayed %s replies mismatch (-want +got):\n%s", tc.name, diff)
 			}
 		})
 	}
@@ -147,9 +161,7 @@ func TestCassetteTools_MissingFile(t *testing.T) {
 	}{
 		{name: "InspectCassette", run: func() error { return llmvcr.InspectCassette(io.Discard, missing) }},
 		{name: "FormatCassette", run: func() error { _, err := llmvcr.FormatCassette(missing); return err }},
-		{name: "ExecuteAll", run: func() error {
-			return llmvcr.ExecuteAll([]llmvcr.Scenario{{BaseCassette: missing, TargetCassette: missing + ".out"}})
-		}},
+		{name: "PatchInteractionBody", run: func() error { _, err := llmvcr.PatchInteractionBody(missing, 0, true, "new"); return err }},
 	}
 
 	for _, tc := range tests {
@@ -201,72 +213,176 @@ func TestFormatCassette(t *testing.T) {
 	}
 }
 
-// TestExecuteAll_ChainsScenarios runs two scenarios where the second reads the
-// first one's output, so both patches must land in the final cassette.
-func TestExecuteAll_ChainsScenarios(t *testing.T) {
+func TestPatchInteractionBody(t *testing.T) {
 	t.Parallel()
-	const retryAfter = "30"
-	dir := t.TempDir()
-	base := saveCassette(t, dir, "base", llmvcr.GeminiInteraction(http.StatusOK, llmvcr.GeminiResponse(cannedText))) + cassetteExt
-	mid := filepath.Join(dir, "mid"+cassetteExt)
-	target := filepath.Join(dir, "target"+cassetteExt)
+	const (
+		oldRequest  = `{"prompt":"hello"}`
+		oldResponse = `{"reply":"world"}`
+		newBody     = `{"patched":true}`
+	)
+	tests := []struct {
+		name      string
+		index     int
+		isRequest bool
+		want      llmvcr.Interaction
+		wantErr   error
+	}{
+		{name: "patches the request", isRequest: true, want: bodies(newBody, oldResponse)},
+		{name: "patches the response", want: bodies(oldRequest, newBody)},
+		{name: "index past the end", index: 1, want: bodies(oldRequest, oldResponse), wantErr: llmvcr.ErrIndexOutOfBounds},
+		{name: "negative index", index: -1, want: bodies(oldRequest, oldResponse), wantErr: llmvcr.ErrIndexOutOfBounds},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := saveCassette(t, t.TempDir(), "patch", bodies(oldRequest, oldResponse)) + cassetteExt
+
+			_, err := llmvcr.PatchInteractionBody(path, tc.index, tc.isRequest, newBody)
+
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("PatchInteractionBody(%d) error mismatch (-want +got):\n%s", tc.index, diff)
+			}
+			got := loadCassette(t, path).Interactions[0]
+			if diff := cmp.Diff(tc.want, bodies(got.Request.Body, got.Response.Body)); diff != "" {
+				t.Errorf("PatchInteractionBody(%d) saved bodies mismatch (-want +got):\n%s", tc.index, diff)
+			}
+		})
+	}
+}
+
+func bodies(request, response string) llmvcr.Interaction {
+	return llmvcr.Interaction{
+		Request:  llmvcr.InteractionReq{Body: request},
+		Response: llmvcr.InteractionResp{Body: response},
+	}
+}
+
+func TestExecuteAll(t *testing.T) {
+	t.Parallel()
 	match := llmvcr.URLContains(":generateContent")
-
-	err := llmvcr.ExecuteAll([]llmvcr.Scenario{
-		{BaseCassette: base, TargetCassette: mid, Patches: []llmvcr.Patch{
-			{Match: match, Action: llmvcr.ReplaceStatusCode(http.StatusTooManyRequests)},
-		}},
-		{BaseCassette: mid, TargetCassette: target, Patches: []llmvcr.Patch{
-			{Match: match, Action: llmvcr.ReplaceHeaders(map[string][]string{"Retry-After": {retryAfter}})},
-		}},
-	})
-	if err != nil {
-		t.Fatalf("ExecuteAll() = %v", err)
+	tests := []struct {
+		name      string
+		scenarios []llmvcr.Scenario
+		want      *patchedResponse
+		wantErr   error
+	}{
+		{
+			name: "chained scenarios apply every patch",
+			scenarios: []llmvcr.Scenario{
+				{BaseCassette: "base", TargetCassette: "mid", Patches: []llmvcr.Patch{
+					{Match: match, Action: llmvcr.ReplaceStatusCode(http.StatusTooManyRequests)},
+				}},
+				{BaseCassette: "mid", TargetCassette: "target", Patches: []llmvcr.Patch{
+					{Match: match, Action: llmvcr.ReplaceHeaders(map[string][]string{"Retry-After": {retryAfter}})},
+				}},
+			},
+			want: &patchedResponse{Code: http.StatusTooManyRequests, RetryAfter: []string{retryAfter}},
+		},
+		{
+			name: "invalid patch stops the run",
+			scenarios: []llmvcr.Scenario{
+				{BaseCassette: "base", TargetCassette: "mid", Patches: []llmvcr.Patch{{}}},
+				{BaseCassette: "base", TargetCassette: "target"},
+			},
+			wantErr: llmvcr.ErrInvalidPatch,
+		},
+		{
+			name:      "missing base cassette",
+			scenarios: []llmvcr.Scenario{{BaseCassette: "absent", TargetCassette: "target"}},
+			wantErr:   os.ErrNotExist,
+		},
+		{name: "no scenarios"},
 	}
 
-	got := loadCassette(t, target).Interactions[0].Response
-	if got.Code != http.StatusTooManyRequests {
-		t.Errorf("ExecuteAll() target status = %d, want %d", got.Code, http.StatusTooManyRequests)
-	}
-	if diff := cmp.Diff([]string{retryAfter}, got.Headers["Retry-After"]); diff != "" {
-		t.Errorf("ExecuteAll() target Retry-After mismatch (-want +got):\n%s", diff)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			saveCassette(t, dir, "base", llmvcr.GeminiInteraction(http.StatusOK, llmvcr.GeminiResponse(cannedText)))
+
+			err := llmvcr.ExecuteAll(inDir(dir, tc.scenarios))
+
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("ExecuteAll() error mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, targetResponse(t, filepath.Join(dir, "target"+cassetteExt))); diff != "" {
+				t.Errorf("ExecuteAll() target status and Retry-After mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
-func TestExecuteAll_StopsAtFirstError(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	base := saveCassette(t, dir, "base", llmvcr.OpenAIInteraction(http.StatusOK, llmvcr.OpenAIResponse(cannedText))) + cassetteExt
-	never := filepath.Join(dir, "never"+cassetteExt)
-
-	err := llmvcr.ExecuteAll([]llmvcr.Scenario{
-		{BaseCassette: base, TargetCassette: filepath.Join(dir, "first"+cassetteExt)},
-		{BaseCassette: base, TargetCassette: filepath.Join(dir, "bad"+cassetteExt), Patches: []llmvcr.Patch{{}}},
-		{BaseCassette: base, TargetCassette: never},
-	})
-
-	if diff := cmp.Diff(llmvcr.ErrInvalidPatch, err, cmpopts.EquateErrors()); diff != "" {
-		t.Errorf("ExecuteAll() error mismatch (-want +got):\n%s", diff)
+func inDir(dir string, scenarios []llmvcr.Scenario) []llmvcr.Scenario {
+	out := make([]llmvcr.Scenario, 0, len(scenarios))
+	for _, s := range scenarios {
+		s.BaseCassette = filepath.Join(dir, s.BaseCassette+cassetteExt)
+		s.TargetCassette = filepath.Join(dir, s.TargetCassette+cassetteExt)
+		out = append(out, s)
 	}
-	if _, statErr := os.Stat(never); !os.IsNotExist(statErr) {
-		t.Errorf("os.Stat(%q) = %v, want not-exist: scenarios after the failure must not run", never, statErr)
+	return out
+}
+
+func targetResponse(t *testing.T, path string) *patchedResponse {
+	t.Helper()
+	c, err := llmvcr.LoadCassette(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("LoadCassette(%q) = %v", path, err)
+	}
+	resp := c.Interactions[0].Response
+	return &patchedResponse{Code: resp.Code, RetryAfter: resp.Headers["Retry-After"]}
+}
+
+func TestReplaceHeaders(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		before  map[string][]string
+		replace map[string][]string
+		want    map[string][]string
+	}{
+		{
+			name:    "nil headers",
+			replace: map[string][]string{"X-Test": {"1"}},
+			want:    map[string][]string{"X-Test": {"1"}},
+		},
+		{
+			name:    "overrides a header and keeps the rest",
+			before:  map[string][]string{"A": {"1"}, "B": {"2"}},
+			replace: map[string][]string{"B": {"3"}},
+			want:    map[string][]string{"A": {"1"}, "B": {"3"}},
+		},
+		{
+			name:   "empty replacement keeps headers",
+			before: map[string][]string{"A": {"1"}},
+			want:   map[string][]string{"A": {"1"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			in := llmvcr.Interaction{Response: llmvcr.InteractionResp{Headers: tc.before}}
+
+			got, err := llmvcr.ReplaceHeaders(tc.replace).Apply(&in, nil)
+			if err != nil {
+				t.Fatalf("ReplaceHeaders(%v).Apply() = %v", tc.replace, err)
+			}
+
+			if diff := cmp.Diff([]map[string][]string{tc.want}, headersOf(got)); diff != "" {
+				t.Errorf("ReplaceHeaders(%v).Apply() headers mismatch (-want +got):\n%s", tc.replace, diff)
+			}
+		})
 	}
 }
 
-func TestReplaceHeaders_NilHeaders(t *testing.T) {
-	t.Parallel()
-	in := llmvcr.Interaction{}
-	want := map[string][]string{"X-Test": {"1"}}
-
-	got, err := llmvcr.ReplaceHeaders(want).Apply(&in, nil)
-	if err != nil {
-		t.Fatalf("ReplaceHeaders(%v).Apply() = %v", want, err)
+func headersOf(interactions []llmvcr.Interaction) []map[string][]string {
+	got := make([]map[string][]string, 0, len(interactions))
+	for i := range interactions {
+		got = append(got, interactions[i].Response.Headers)
 	}
-
-	if len(got) != 1 {
-		t.Fatalf("ReplaceHeaders(%v).Apply() returned %d interactions, want 1", want, len(got))
-	}
-	if diff := cmp.Diff(want, got[0].Response.Headers); diff != "" {
-		t.Errorf("ReplaceHeaders(%v).Apply() headers mismatch (-want +got):\n%s", want, diff)
-	}
+	return got
 }

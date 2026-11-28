@@ -7,13 +7,25 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/pkg/vectorstore/vectorstoretest"
 )
 
-// TestRunStoreConformanceMemoryStore runs the harness against the reference
-// in-memory store, so the kit itself is exercised (and a broken check is
-// caught) in its own package rather than only from downstream backends.
-func TestRunStoreConformanceMemoryStore(t *testing.T) {
+const presizedCapacity = 64
+
+func TestRunStoreConformance(t *testing.T) {
 	t.Parallel()
-	vectorstoretest.RunStoreConformance(t, func(tb testing.TB) vectorstoretest.Store {
-		tb.Helper()
-		return vectorstore.NewMemoryStore()
-	})
+	tests := []struct {
+		name string
+		opts []vectorstore.MemoryStoreOption
+	}{
+		{name: "default memory store"},
+		{name: "presized memory store", opts: []vectorstore.MemoryStoreOption{vectorstore.WithInitialCapacity(presizedCapacity)}},
+		{name: "negative capacity is ignored", opts: []vectorstore.MemoryStoreOption{vectorstore.WithInitialCapacity(-1)}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			vectorstoretest.RunStoreConformance(t, func(testing.TB) vectorstoretest.Store {
+				return vectorstore.NewMemoryStore(tc.opts...)
+			})
+		})
+	}
 }

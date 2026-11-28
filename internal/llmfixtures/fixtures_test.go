@@ -9,9 +9,6 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/internal/llmfixtures"
 )
 
-// TestFixturesWrapPayload checks that each canned provider reply is valid JSON
-// in that provider's wire shape and carries the matching payload verbatim, and
-// that every payload is itself valid JSON as the analyzers expect.
 func TestFixturesWrapPayload(t *testing.T) {
 	t.Parallel()
 
