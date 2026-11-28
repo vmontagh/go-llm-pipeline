@@ -326,11 +326,24 @@ borderline conditions surface without blocking automation.
 types appear in the analyzer API. Their exported API follows semantic versioning, so before v1.0.0
 a breaking change ships only in a new minor release and is listed in the release notes. All other
 packages, including the provider implementations under `pkg/provider/`, are experimental and may
-change in any release.
+change in any minor release.
 
 The API compatibility workflow runs `make api-diff`, which uses `apidiff` to list every change to a
 stable package since `main` in the job summary and fails the pull request on an incompatible one.
 Add the `breaking-change` label to accept an intended break.
+
+### Versioning
+
+Releases follow [semantic versioning](https://semver.org/). Before v1.0.0, versions are bumped
+as follows:
+
+| Change since the last release | Bump |
+|---|---|
+| Bug fixes, security fixes, dependency updates, docs or CI only | Patch (`v0.5.0` → `v0.5.1`) |
+| New exported API in any package | Minor (`v0.5.0` → `v0.6.0`) |
+| Breaking change to any package | Minor, listed in the release notes |
+
+When a release mixes changes, the largest bump wins.
 
 ### Determinism and testing
 
