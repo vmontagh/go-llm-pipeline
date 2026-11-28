@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -243,9 +244,8 @@ func TestPatchInteractionBody(t *testing.T) {
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("PatchInteractionBody(%d) error mismatch (-want +got):\n%s", tc.index, diff)
 			}
-			got := loadCassette(t, path).Interactions[0]
-			if diff := cmp.Diff(tc.want, bodies(got.Request.Body, got.Response.Body)); diff != "" {
-				t.Errorf("PatchInteractionBody(%d) saved bodies mismatch (-want +got):\n%s", tc.index, diff)
+			if diff := cmp.Diff(tc.want, loadCassette(t, path).Interactions[0], cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("PatchInteractionBody(%d) saved interaction mismatch (-want +got):\n%s", tc.index, diff)
 			}
 		})
 	}
@@ -253,8 +253,16 @@ func TestPatchInteractionBody(t *testing.T) {
 
 func bodies(request, response string) llmvcr.Interaction {
 	return llmvcr.Interaction{
-		Request:  llmvcr.InteractionReq{Body: request},
-		Response: llmvcr.InteractionResp{Body: response},
+		Request: llmvcr.InteractionReq{
+			Body:          request,
+			ContentLength: len(request),
+			Headers:       map[string][]string{"Content-Length": {strconv.Itoa(len(request))}},
+		},
+		Response: llmvcr.InteractionResp{
+			Body:          response,
+			ContentLength: len(response),
+			Headers:       map[string][]string{"Content-Length": {strconv.Itoa(len(response))}},
+		},
 	}
 }
 

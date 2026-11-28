@@ -3,6 +3,7 @@
 package appendfile_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -71,6 +72,10 @@ func openReadWrite(t *testing.T, path string) *os.File {
 	if err != nil {
 		t.Fatalf("OpenReadWrite(%q) = %v, want nil", path, err)
 	}
-	t.Cleanup(func() { _ = f.Close() })
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Errorf("closing %q: %v", path, err)
+		}
+	})
 	return f
 }
