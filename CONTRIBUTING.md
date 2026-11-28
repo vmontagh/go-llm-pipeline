@@ -78,7 +78,8 @@ a regression seed. Only one target can be fuzzed at a time.
 
 ### Releasing
 
-Releases are cut by pushing a `vX.Y.Z` tag on `main`. Nothing is uploaded by
+Releases are cut by pushing a `vX.Y.Z` tag on `main`. Pick the version with the
+[versioning rules](README.md#versioning). Nothing is uploaded by
 hand. The [release workflow](.github/workflows/release.yml) runs
 [GoReleaser](https://goreleaser.com/) (configured in `.goreleaser.yml`) to:
 
