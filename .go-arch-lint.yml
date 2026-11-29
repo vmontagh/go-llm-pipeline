@@ -19,6 +19,8 @@ components:
     in: pkg/observ/**
   analyzer:
     in: pkg/analyzer
+  llmjson:
+    in: pkg/llmjson/**
   provider:
     in: pkg/provider/**
   gemini:
@@ -69,6 +71,12 @@ deps:
     anyVendorDeps: true
     mayDependOn:
       - doclinks
+
+  llmjson:
+    anyProjectDeps: false
+    anyVendorDeps: true
+    mayDependOn:
+      - llmjson
 
   logger:
     anyProjectDeps: false
@@ -157,6 +165,7 @@ deps:
       - httputil
       - provider
       - policy
+      - llmjson
       - analyzer
       - ollama # examples only: replayed from cassettes
       - llmvcr # examples only

@@ -343,6 +343,24 @@ func TestExtract(t *testing.T) {
 			wantCalls: 1,
 		},
 		{
+			name:      "comma_inside_a_string_is_kept",
+			responses: []string{`{"number":"A-8","total":8,"tags":["Hello,"],}`},
+			want:      invoice{Number: "A-8", Total: 8, Tags: []string{"Hello,"}},
+			wantCalls: 1,
+		},
+		{
+			name:      "repairable_json_before_an_invalid_object",
+			responses: []string{"{\"number\":\"A-9\",\"total\":9,}\n{\"note\":\"\\uZZZZ\"}"},
+			want:      invoice{Number: "A-9", Total: 9},
+			wantCalls: 1,
+		},
+		{
+			name:      "repairable_json_before_prose_with_backslashes",
+			responses: []string{"{\"number\":\"A-10\",\"total\":10,}\nSaved to C:\\temp\\invoice.json"},
+			want:      invoice{Number: "A-10", Total: 10},
+			wantCalls: 1,
+		},
+		{
 			name:          "field_validation_recovers",
 			responses:     []string{`{"number":"","total":-5}`, `{"number":"A-3","total":5}`},
 			want:          invoice{Number: "A-3", Total: 5},

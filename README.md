@@ -300,6 +300,7 @@ borderline conditions surface without blocking automation.
 | Package | Description |
 | --- | --- |
 | `pkg/analyzer` | `Builder` and `Template` for LLM analysis, typed `Extract`, tool calling, domain-agnostic `Asset`, sentinel errors. |
+| `pkg/llmjson` | Finds every JSON object in LLM output and repairs common faults: truncation, trailing or missing commas, comments, single quotes, Python literals, invalid escapes. |
 | `pkg/pipeline` | Concurrency utilities: generic worker-pool `Consume`, `PauseGate`, resumable runs (`Checkpoint`, `FileCheckpoint`, `Checkpointed`), and a dead-letter queue. |
 | `pkg/provider` | Concurrency-safe `KeyPool` of API credentials with per-key cooldown and rotation, and `Guard` for adaptive concurrency and a circuit breaker. |
 | `pkg/provider/openai` | Transport half of the analyzer Template Method for OpenAI. |

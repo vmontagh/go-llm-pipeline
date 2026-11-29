@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/vmontagh/go-llm-pipeline/pkg/llmjson"
 	"github.com/vmontagh/go-llm-pipeline/pkg/provider"
 )
 
@@ -270,17 +271,13 @@ func firstPresentKey(schema map[string]any, keys ...string) (string, bool) {
 // (valid, schema-conforming JSON that cannot map to T).
 func decodeAndValidate[T any](schema map[string]any, raw string, strict bool) (T, FeedbackInput, error) {
 	var zero T
-	objects := extractAllJSON(raw)
+	objects := llmjson.Objects(raw)
 	if len(objects) == 0 {
 		err := fmt.Errorf("%w: no JSON object found", ErrJSONMalformed)
 		return zero, FeedbackInput{Schema: schema, Raw: raw, ParseError: err}, err
 	}
 
 	objBytes := []byte(objects[0])
-	if !json.Valid(objBytes) {
-		err := fmt.Errorf("%w: response is not syntactically valid JSON", ErrJSONMalformed)
-		return zero, FeedbackInput{Schema: schema, Raw: raw, ParseError: err}, err
-	}
 
 	if err := Validate(schema, objBytes); err != nil {
 		return zero, FeedbackInput{Schema: schema, Raw: raw, Fields: fieldErrors(err)}, err
