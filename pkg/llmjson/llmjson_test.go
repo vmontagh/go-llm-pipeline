@@ -10,8 +10,8 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/pkg/llmjson"
 )
 
-// tooDeep nests arrays past the parser's depth limit.
-const tooDeep = 10_001
+// maxNesting is encoding/json's limit on nested objects and arrays.
+const maxNesting = 10_000
 
 func TestObjects(t *testing.T) {
 	t.Parallel()
@@ -52,7 +52,19 @@ func TestObjects(t *testing.T) {
 		{name: "unterminated_comment_ends_the_input", in: `{"a":1 /* note`, want: []string{`{"a":1}`}},
 		{name: "repairable_object_before_an_invalid_one", in: "{\"n\":6,}\n{\"note\":\"\\uZZZZ\"}", want: []string{`{"n":6}`, `{"note":"\\uZZZZ"}`}},
 		{name: "repairable_object_before_prose_with_backslashes", in: "{\"n\":6,}\nSaved to C:\\temp\\out.json", want: []string{`{"n":6}`}},
-		{name: "too_deep", in: `{"a":` + strings.Repeat("[", tooDeep)},
+		{name: "deepest_allowed", in: `{"a":` + strings.Repeat("[", maxNesting-1), want: []string{`{"a":` + strings.Repeat("[", maxNesting-1) + strings.Repeat("]", maxNesting-1) + "}"}},
+		{name: "too_deep", in: `{"a":` + strings.Repeat("[", maxNesting)},
+		{name: "rejected_object_hides_its_nested_objects", in: `{"bad":hello,"nested":{"a":1}} {"b":2}`, want: []string{`{"b":2}`}},
+		{name: "rejected_object_with_braces_in_strings", in: `{"bad":hello,"s":"}",'t':'{'} {"b":2}`, want: []string{`{"b":2}`}},
+		{name: "rejected_object_with_apostrophe_in_prose", in: `{"bad": it's {"a":1}} {"b":2}`, want: []string{`{"b":2}`}},
+		{name: "rejected_object_ends_at_a_code_fence", in: "```json\n{\"bad\":hello\n```\n{\"b\":2}", want: []string{`{"b":2}`}},
+		{name: "truncated_string_ends_at_its_code_fence", in: "```json\n{\"a\":\"par\n```\nThanks!", want: []string{`{"a":"par"}`}},
+		{name: "code_fence_inside_a_string_is_kept", in: "```json\n{\"a\":\"x ``` y\"}\n```", want: []string{"{\"a\":\"x ``` y\"}"}},
+		{name: "truncated_number_before_a_code_fence", in: "```json\n{\"a\":1.\n```", want: []string{`{"a":1}`}},
+		{name: "truncated_literal_before_a_code_fence", in: "```json\n{\"a\":1,\"b\":tr\n```", want: []string{`{"a":1}`}},
+		{name: "escaped_apostrophe_in_double_quotes_keeps_its_backslash", in: `{"p":"C:\'data"}`, want: []string{`{"p":"C:\\'data"}`}},
+		{name: "lone_sign_is_rejected", in: `{"a":[+"x"]}`},
+		{name: "number_with_trailing_junk_at_the_end", in: `{"a":12e+`, want: []string{`{"a":12}`}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

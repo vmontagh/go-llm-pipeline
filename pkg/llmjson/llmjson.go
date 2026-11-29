@@ -5,16 +5,15 @@
 // string value, and an object it cannot repair is skipped rather than guessed.
 package llmjson
 
-import (
-	"encoding/json"
-	"strings"
-)
+import "strings"
 
-// maxDepth bounds nesting so hostile input cannot exhaust the stack.
+// maxDepth bounds nesting, counting the outer object, to encoding/json's limit
+// so output stays valid and hostile input cannot exhaust the stack.
 const maxDepth = 10_000
 
 const (
 	codeFence   = "```"
+	spaceChars  = " \t\r\n"
 	quoteChars  = `"'`
 	numberChars = "+-0123456789.eE"
 	jsonTrue    = "true"
@@ -33,17 +32,82 @@ var literals = map[string]string{
 // object that could not be repaired, are not returned separately.
 func Objects(text string) []string {
 	var objs []string
+	inFence := false
 	for i := 0; ; {
-		start := strings.IndexByte(text[i:], '{')
-		if start < 0 {
+		n := strings.IndexByte(text[i:], '{')
+		if n < 0 {
 			return objs
 		}
-		p := &parser{in: text, end: len(text), pos: i + start}
-		if p.object(0) == ok {
-			objs = append(objs, string(p.out))
+		start := i + n
+		if strings.Count(text[i:start], codeFence)%2 == 1 {
+			inFence = !inFence
 		}
-		i = max(p.pos, i+start+1)
+		p := &parser{in: text, end: len(text), pos: start, fence: -1}
+		if inFence {
+			p.fence = closingFence(text, start)
+		}
+		if p.object(1) == ok {
+			objs = append(objs, string(p.out))
+			i = p.pos
+			continue
+		}
+		// Objects nested in a rejected one belong to it, so skip all of it.
+		i = max(p.pos, skipSpan(text, start))
 	}
+}
+
+// closingFence returns where the code fence enclosing an object that starts
+// at start ends, ignoring whitespace before the fence, or -1 if it does not.
+func closingFence(text string, start int) int {
+	n := strings.Index(text[start:], codeFence)
+	if n < 0 {
+		return -1
+	}
+	return len(strings.TrimRight(text[:start+n], spaceChars))
+}
+
+// skipSpan returns the end of the brace-balanced span that starts at start,
+// or where a code fence or the text ends first. It recognizes strings, so
+// braces inside them do not count; an apostrophe starts a string only where a
+// key or value can, since prose uses it too.
+func skipSpan(text string, start int) int {
+	depth := 0
+	var prev byte
+	for i := start; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case strings.HasPrefix(text[i:], codeFence):
+			return i
+		case c == '"' || c == '\'' && strings.IndexByte("{[,:", prev) >= 0:
+			i = stringEnd(text, i)
+		case c == '{' || c == '[':
+			depth++
+		case c == '}' || c == ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+		if strings.IndexByte(spaceChars, c) < 0 {
+			prev = c
+		}
+	}
+	return len(text)
+}
+
+// stringEnd returns the index of the quote that closes the string starting
+// at i, or the last index of text if the string is not closed.
+func stringEnd(text string, i int) int {
+	quote := text[i]
+	for i++; i < len(text); i++ {
+		switch text[i] {
+		case '\\':
+			i++
+		case quote:
+			return i
+		}
+	}
+	return len(text) - 1
 }
 
 type result int
@@ -56,13 +120,24 @@ const (
 )
 
 type parser struct {
-	in  string
-	end int // a code fence ends the input early
-	pos int
-	out []byte
+	in    string
+	end   int // a code fence ends the input early
+	fence int // where the enclosing code fence closes, or -1
+	pos   int
+	out   []byte
 }
 
 func (p *parser) eof() bool { return p.pos >= p.end }
+
+// atEnd reports whether only whitespace, comments or a code fence remain, so
+// an unfinished token there was cut off rather than malformed.
+func (p *parser) atEnd() bool {
+	pos := p.pos
+	p.skipSpace()
+	end := p.eof()
+	p.pos = pos
+	return end
+}
 
 func (p *parser) peek() byte { return p.in[p.pos] }
 
@@ -82,7 +157,7 @@ func (p *parser) skipSpace() {
 			} else {
 				p.pos = p.end
 			}
-		case strings.IndexByte(" \t\r\n", rest[0]) >= 0:
+		case strings.IndexByte(spaceChars, rest[0]) >= 0:
 			p.pos++
 		default:
 			return
@@ -218,8 +293,22 @@ func (p *parser) value(depth int) result {
 }
 
 // str copies a quoted string as a JSON string. It reports false when the
-// input ends before the closing quote; the string is closed either way.
+// input ends before the closing quote; the string is closed either way. A
+// string left open inside a code fence ends at the fence, so the fence and
+// text after it are not taken into the value.
 func (p *parser) str() bool {
+	start, mark := p.pos, len(p.out)
+	if p.copyString() {
+		return true
+	}
+	if start < p.fence && p.fence < p.end {
+		p.pos, p.out, p.end = start, p.out[:mark], p.fence
+		p.copyString()
+	}
+	return false
+}
+
+func (p *parser) copyString() bool {
 	quote := p.peek()
 	p.pos++
 	p.out = append(p.out, '"')
@@ -231,7 +320,7 @@ func (p *parser) str() bool {
 			p.out = append(p.out, '"')
 			return true
 		case c == '\\':
-			if !p.escape() {
+			if !p.escape(quote) {
 				p.pos = p.end
 			}
 		case c == '"':
@@ -249,21 +338,22 @@ func (p *parser) str() bool {
 	return false
 }
 
-// escape copies the escape sequence at p.pos. An invalid escape keeps its
-// backslash as text. It reports false when the input ends mid-escape.
-func (p *parser) escape() bool {
+// escape copies the escape sequence at p.pos in a string quoted by quote. An
+// invalid escape keeps its backslash as text. It reports false when the input
+// ends mid-escape.
+func (p *parser) escape(quote byte) bool {
 	rest := p.in[p.pos:p.end]
 	if len(rest) < len(`\x`) {
 		return false
 	}
-	switch e := rest[1]; e {
-	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+	switch e := rest[1]; {
+	case strings.IndexByte(`"\/bfnrt`, e) >= 0:
 		p.out = append(p.out, rest[:2]...)
 		p.pos += 2
-	case '\'':
+	case e == '\'' && quote == '\'':
 		p.out = append(p.out, '\'')
 		p.pos += 2
-	case 'u':
+	case e == 'u':
 		const unicodeEscapeLen = len(`\u0000`)
 		hex := rest[2:min(len(rest), unicodeEscapeLen)]
 		switch {
@@ -289,17 +379,15 @@ func (p *parser) number() result {
 		p.pos++
 	}
 	num := strings.TrimPrefix(p.in[start:p.pos], "+")
-	if !p.eof() && !isNumber(num) {
+	n := numberPrefix(num)
+	// A number cut off by the end of the input keeps its longest valid prefix.
+	if (n == 0 || n < len(num)) && !p.atEnd() {
 		return bad
 	}
-	// A number cut off by the end of the input keeps its longest valid prefix.
-	for num != "" && !isNumber(num) {
-		num = num[:len(num)-1]
-	}
-	if num == "" {
+	if n == 0 {
 		return incomplete
 	}
-	p.out = append(p.out, num...)
+	p.out = append(p.out, num[:n]...)
 	return ok
 }
 
@@ -313,7 +401,7 @@ func (p *parser) literal() result {
 		p.out = append(p.out, lit...)
 		return ok
 	}
-	if p.eof() && word != "" {
+	if word != "" && p.atEnd() {
 		for spelling := range literals {
 			if strings.HasPrefix(spelling, word) {
 				return incomplete
@@ -349,8 +437,44 @@ func isHex(s string) bool {
 	return true
 }
 
-// isNumber reports whether s is a JSON number. The leading-character check
-// rejects forms json.Valid would accept only as other values.
-func isNumber(s string) bool {
-	return s != "" && (s[0] == '-' || '0' <= s[0] && s[0] <= '9') && json.Valid([]byte(s))
+// numberPrefix returns the length of the longest prefix of s that is a JSON
+// number, or 0 if there is none.
+func numberPrefix(s string) int {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	switch {
+	case i < len(s) && s[i] == '0':
+		i++
+	case i < len(s) && '1' <= s[i] && s[i] <= '9':
+		i = digitsEnd(s, i)
+	default:
+		return 0
+	}
+	valid := i
+	if i < len(s) && s[i] == '.' {
+		if j := digitsEnd(s, i+1); j > i+1 {
+			valid, i = j, j
+		} else {
+			return valid
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		if k := digitsEnd(s, j); k > j {
+			valid = k
+		}
+	}
+	return valid
+}
+
+func digitsEnd(s string, i int) int {
+	for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+		i++
+	}
+	return i
 }
