@@ -12,6 +12,9 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/pkg/analyzer"
 )
 
+// errRejected is returned by a WithCheck that rejects every result.
+var errRejected = errors.New("rejected")
+
 // TestExtractSchemaMarshalFailure covers F6: an unmarshalable WithSchema makes
 // Extract fail fast, before any provider call.
 func TestExtractSchemaMarshalFailure(t *testing.T) {
@@ -302,6 +305,10 @@ func TestExtractTypelessRoot(t *testing.T) {
 func TestExtract(t *testing.T) {
 	t.Parallel()
 
+	const source = "Invoice A-1 for consulting\n  services"
+	tagsGrounded := analyzer.WithCheck(func(v invoice) error { return analyzer.CheckQuotes(source, v.Tags) })
+	rejects := analyzer.WithCheck(func(invoice) error { return errRejected })
+
 	tests := []struct {
 		name          string
 		responses     []string
@@ -382,6 +389,41 @@ func TestExtract(t *testing.T) {
 			wantPromptHas: "expected number",
 		},
 		{
+			name:      "grounded_quotes_pass",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting services"]}`},
+			opts:      []analyzer.ExtractOption{tagsGrounded},
+			want:      invoice{Number: "A-1", Total: 1, Tags: []string{"consulting services"}},
+			wantCalls: 1,
+		},
+		{
+			name:      "ungrounded_quote_recovers",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting work"]}`, `{"number":"A-1","total":1,"tags":["consulting"]}`},
+			opts:      []analyzer.ExtractOption{tagsGrounded},
+			want:      invoice{Number: "A-1", Total: 1, Tags: []string{"consulting"}},
+			wantCalls: 2,
+			wantPromptHas: `Fix the following problems:
+- analyzer: ungrounded quote: "consulting work" is not in the source, copy it exactly`,
+		},
+		{
+			name:      "persistent_ungrounded_quote",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting work"]}`},
+			opts:      []analyzer.ExtractOption{tagsGrounded, analyzer.WithMaxAttempts(2)},
+			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, analyzer.ErrUngrounded},
+			wantCalls: 2,
+		},
+		{
+			name:      "every_failing_check_is_reported",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting work"]}`},
+			opts:      []analyzer.ExtractOption{rejects, tagsGrounded, analyzer.WithMaxAttempts(1)},
+			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, errRejected, analyzer.ErrUngrounded},
+			wantCalls: 1,
+		},
+		{
+			name:     "check_for_another_type",
+			opts:     []analyzer.ExtractOption{analyzer.WithCheck(func(string) error { return nil })},
+			wantErrs: []error{analyzer.ErrOptionType},
+		},
+		{
 			name:      "persistent_malformed_json",
 			responses: []string{"not json"},
 			opts:      []analyzer.ExtractOption{analyzer.WithMaxAttempts(3)},
@@ -414,7 +456,7 @@ func TestExtract(t *testing.T) {
 			if len(a.prompts) != tc.wantCalls {
 				t.Errorf("Analyze called %d times, want %d", len(a.prompts), tc.wantCalls)
 			}
-			if !strings.Contains(a.prompts[0], "JSON Schema") {
+			if len(a.prompts) > 0 && !strings.Contains(a.prompts[0], "JSON Schema") {
 				t.Errorf("first prompt missing schema instruction: %q", a.prompts[0])
 			}
 			if tc.wantPromptHas != "" {
