@@ -258,9 +258,8 @@ func TestSameOriginClientStopsRedirectLoop(t *testing.T) {
 	}
 }
 
-// Not parallel: it uses http.DefaultTransport, whose pooled connections any
-// concurrent srv.Close drops mid-request.
 func TestSameOriginClientTimeout(t *testing.T) {
+	t.Parallel()
 	const (
 		callerTimeout = time.Minute
 		timeout       = time.Second
@@ -275,6 +274,7 @@ func TestSameOriginClientTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			caller := &http.Client{Timeout: callerTimeout}
 
 			got := SameOriginClient(caller, tt.timeout)
