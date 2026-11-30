@@ -216,12 +216,16 @@ func (p *parser) skipSpace() {
 // skipBlockComment skips a block comment. One left open stops at the next
 // code fence line, which then ends the input, or else at the end of input.
 func (p *parser) skipBlockComment() {
-	bodyStart := p.pos + len(blockCommentStart)
-	end := p.end
-	if n := strings.Index(p.in[bodyStart:p.end], blockCommentEnd); n >= 0 {
-		end = bodyStart + n + len(blockCommentEnd)
+	for p.pos += len(blockCommentStart); !p.eof(); p.pos++ {
+		switch rest := p.rest(); {
+		case strings.HasPrefix(rest, blockCommentEnd):
+			p.pos += len(blockCommentEnd)
+			return
+		case isLineBreak(rest[0]) && fenceLine(rest):
+			p.pos++
+			return
+		}
 	}
-	p.pos = nextFenceLine(p.in, p.pos, end)
 }
 
 // lineEnd returns the index of the first line break in s, or len(s).
