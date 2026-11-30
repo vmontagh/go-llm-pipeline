@@ -307,7 +307,6 @@ func TestExtract(t *testing.T) {
 
 	const source = "Invoice A-1 for consulting\n  services"
 	tagsGrounded := analyzer.WithCheck(func(v invoice) error { return analyzer.CheckQuotes(source, v.Tags) })
-	passes := analyzer.WithCheck(func(invoice) error { return nil })
 	rejects := analyzer.WithCheck(func(invoice) error { return errRejected })
 
 	tests := []struct {
@@ -413,10 +412,10 @@ func TestExtract(t *testing.T) {
 			wantCalls: 2,
 		},
 		{
-			name:      "every_check_runs",
-			responses: []string{`{"number":"A-1","total":1}`},
-			opts:      []analyzer.ExtractOption{passes, rejects, analyzer.WithMaxAttempts(1)},
-			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, errRejected},
+			name:      "every_failing_check_is_reported",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting work"]}`},
+			opts:      []analyzer.ExtractOption{rejects, tagsGrounded, analyzer.WithMaxAttempts(1)},
+			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, errRejected, analyzer.ErrUngrounded},
 			wantCalls: 1,
 		},
 		{

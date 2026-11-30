@@ -314,19 +314,29 @@ func decodeAndValidate[T any](schema map[string]any, raw string, strict bool) (T
 	return value, FeedbackInput{}, nil
 }
 
+// Prompt text Extract sends to the model.
+const (
+	schemaInstruction = "Respond with ONLY a single JSON object conforming to this JSON Schema:"
+	feedbackIntro     = "Your previous response was invalid and must be corrected."
+	decodeIntro       = "The response was valid JSON but did not match the required structure: "
+	malformedIntro    = "The response did not contain a valid JSON object: "
+	fieldErrorsIntro  = "Fix the following field errors:"
+	checkErrorsIntro  = "Fix the following problems:"
+	feedbackOutro     = "Return only the corrected JSON object, with no surrounding text."
+	listItem          = "- "
+	lineBreak         = "\n"
+	paragraphBreak    = lineBreak + lineBreak
+)
+
 // buildPrompt appends the schema instruction and, when the previous attempt
 // failed, the correction feedback to the base prompt. schemaJSON is the
 // pre-marshaled schema. Feedback is replaced each attempt rather than compounded.
 func buildPrompt(base, schemaJSON string, feedback *FeedbackInput, formatter func(FeedbackInput) string) string {
-	var b strings.Builder
-	b.WriteString(base)
-	b.WriteString("\n\nRespond with ONLY a single JSON object conforming to this JSON Schema:\n")
-	b.WriteString(schemaJSON)
+	prompt := base + paragraphBreak + schemaInstruction + lineBreak + schemaJSON
 	if feedback != nil {
-		b.WriteString("\n\n")
-		b.WriteString(formatter(*feedback))
+		prompt += paragraphBreak + formatter(*feedback)
 	}
-	return b.String()
+	return prompt
 }
 
 // defaultFeedback renders a deterministic correction message from a failed
@@ -334,32 +344,27 @@ func buildPrompt(base, schemaJSON string, feedback *FeedbackInput, formatter fun
 // syntactically valid response that did not match the required structure
 // (ErrDecode) so the model gets actionable guidance.
 func defaultFeedback(in FeedbackInput) string { //nolint:gocritic // WithFeedbackFormatter takes FeedbackInput by value.
-	var b strings.Builder
-	b.WriteString("Your previous response was invalid and must be corrected.")
-	if in.ParseError != nil {
-		if errors.Is(in.ParseError, ErrDecode) {
-			b.WriteString("\nThe response was valid JSON but did not match the required structure: ")
-		} else {
-			b.WriteString("\nThe response did not contain a valid JSON object: ")
-		}
-		b.WriteString(in.ParseError.Error())
+	lines := []string{feedbackIntro}
+	switch {
+	case errors.Is(in.ParseError, ErrDecode):
+		lines = append(lines, decodeIntro+in.ParseError.Error())
+	case in.ParseError != nil:
+		lines = append(lines, malformedIntro+in.ParseError.Error())
 	}
 	if len(in.Fields) > 0 {
-		b.WriteString("\nFix the following field errors:")
+		lines = append(lines, fieldErrorsIntro)
 		for _, fe := range in.Fields {
-			b.WriteString("\n- ")
-			b.WriteString(fe.Error())
+			lines = append(lines, listItem+fe.Error())
 		}
 	}
 	if in.CheckError != nil {
-		b.WriteString("\nFix the following problems:")
-		for line := range strings.SplitSeq(in.CheckError.Error(), "\n") {
-			b.WriteString("\n- ")
-			b.WriteString(line)
+		lines = append(lines, checkErrorsIntro)
+		for line := range strings.SplitSeq(in.CheckError.Error(), lineBreak) {
+			lines = append(lines, listItem+line)
 		}
 	}
-	b.WriteString("\nReturn only the corrected JSON object, with no surrounding text.")
-	return b.String()
+	lines = append(lines, feedbackOutro)
+	return strings.Join(lines, lineBreak)
 }
 
 // fieldErrors extracts the *FieldError values from a (possibly joined)
