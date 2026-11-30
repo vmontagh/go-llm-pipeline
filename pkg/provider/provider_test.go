@@ -399,51 +399,80 @@ func TestLease_MarkCooldown(t *testing.T) {
 		})
 	}
 }
-func TestLease_Idempotent(t *testing.T) {
+func TestLeaseCooldown(t *testing.T) {
 	t.Parallel()
+	const long, short = 10 * time.Second, time.Second
+	type state struct {
+		Available   int
+		MinCooldown time.Duration
+	}
 	tests := []struct {
-		name      string
-		action    func(*provider.Lease[string])
-		wantAvail int
+		name string
+		// action uses l and other, two leases on the pool's only key.
+		action func(l, other *provider.Lease[string])
+		want   state
 	}{
 		{
-			name: "Release after MarkCooldown is no-op",
-			action: func(l *provider.Lease[string]) {
-				l.MarkCooldown(provider.TierPolicy{Cooldown: 10 * time.Second}, 0)
-				l.Release() // must NOT clear the cooldown
+			name: "release_after_mark_cooldown_is_noop",
+			action: func(l, _ *provider.Lease[string]) {
+				l.MarkCooldown(provider.TierPolicy{Cooldown: long}, 0)
+				l.Release()
 			},
-			wantAvail: 0,
+			want: state{MinCooldown: long},
 		},
 		{
-			name: "double Release is no-op",
-			action: func(l *provider.Lease[string]) {
+			name: "double_release_is_noop",
+			action: func(l, _ *provider.Lease[string]) {
 				l.Release()
 				l.Release()
 			},
-			wantAvail: 1,
+			want: state{Available: 1},
 		},
 		{
-			name: "MarkCooldown after Release is no-op",
-			action: func(l *provider.Lease[string]) {
+			name: "mark_cooldown_after_release_is_noop",
+			action: func(l, _ *provider.Lease[string]) {
 				l.Release()
-				l.MarkCooldown(provider.TierPolicy{Cooldown: 10 * time.Second}, 0) // must NOT set cooldown
+				l.MarkCooldown(provider.TierPolicy{Cooldown: long}, 0)
 			},
-			wantAvail: 1,
+			want: state{Available: 1},
+		},
+		{
+			name: "overlapping_release_keeps_cooldown",
+			action: func(l, other *provider.Lease[string]) {
+				l.MarkCooldown(provider.TierPolicy{Cooldown: long}, 0)
+				other.Release()
+			},
+			want: state{MinCooldown: long},
+		},
+		{
+			name: "overlapping_shorter_cooldown_keeps_longer",
+			action: func(l, other *provider.Lease[string]) {
+				l.MarkCooldown(provider.TierPolicy{Cooldown: long}, 0)
+				other.MarkCooldown(provider.TierPolicy{Cooldown: short}, 0)
+			},
+			want: state{MinCooldown: long},
+		},
+		{
+			name: "overlapping_longer_cooldown_extends",
+			action: func(l, other *provider.Lease[string]) {
+				l.MarkCooldown(provider.TierPolicy{Cooldown: short}, 0)
+				other.MarkCooldown(provider.TierPolicy{Cooldown: long}, 0)
+			},
+			want: state{MinCooldown: long},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			clk := newFakeClock()
-			p := provider.NewKeyPoolWithClock([]string{"a"}, clk)
-			l, err := p.Acquire(context.Background())
-			if err != nil {
-				t.Fatalf("Acquire: %v", err)
-			}
-			tt.action(l)
-			if diff := cmp.Diff(tt.wantAvail, p.Available()); diff != "" {
-				t.Errorf("Available mismatch (-want +got):\n%s", diff)
+			p := provider.NewKeyPoolWithClock([]string{"a"}, newFakeClock())
+			l, other := acquireLease(t, p), acquireLease(t, p)
+
+			tt.action(l, other)
+
+			got := state{Available: p.Available(), MinCooldown: p.MinCooldown()}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("pool after leases mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
