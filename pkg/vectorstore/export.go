@@ -45,20 +45,29 @@ func (s *MemoryStore) WriteTo(w io.Writer) (int64, error) {
 	return int64(n), nil
 }
 
-// export copies the store under the read lock. Stored slices and maps are never
-// mutated in place, so sharing them with the encoder is safe.
+// export snapshots the store, then checks and sorts the copy without holding
+// the lock, so writers are blocked only while the items are copied.
 func (s *MemoryStore) export() (exportFile, error) {
+	f := s.snapshotExport()
+	for _, it := range f.Items {
+		if err := checkUTF8(Item(it)); err != nil {
+			return exportFile{}, err
+		}
+	}
+	slices.SortFunc(f.Items, func(a, b exportItem) int { return strings.Compare(a.ID, b.ID) })
+	return f, nil
+}
+
+// snapshotExport copies the store, unsorted, under the read lock. Stored
+// slices and maps are never mutated in place, so sharing them is safe.
+func (s *MemoryStore) snapshotExport() exportFile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	items := make([]exportItem, 0, len(s.items))
 	for _, e := range s.items {
-		if err := checkUTF8(e.item); err != nil {
-			return exportFile{}, err
-		}
 		items = append(items, exportItem(e.item))
 	}
-	slices.SortFunc(items, func(a, b exportItem) int { return strings.Compare(a.ID, b.ID) })
-	return exportFile{Version: exportVersion, Dimension: s.dim, Items: items}, nil
+	return exportFile{Version: exportVersion, Dimension: s.dim, Items: items}
 }
 
 // checkUTF8 returns ErrInvalidUTF8 when the item's ID or metadata is not valid
