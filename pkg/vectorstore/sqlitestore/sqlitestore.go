@@ -657,7 +657,8 @@ func (s *Store) Add(ctx context.Context, item vectorstore.Item) error {
 
 // AddBatch inserts items in one transaction, so either every item is stored or
 // none is. It validates every item first, as [Store.Add] does. A later item
-// replaces an earlier one with the same ID.
+// replaces an earlier one with the same ID. Like Add, it returns an error if
+// the batch was committed but its on-disk WAL sidecars could not be secured.
 func (s *Store) AddBatch(ctx context.Context, items []vectorstore.Item) (err error) {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("adding items: %w", err)
