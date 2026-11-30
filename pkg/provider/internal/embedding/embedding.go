@@ -170,7 +170,7 @@ func (r *Retrier) try(ctx context.Context, lease *provpkg.Lease[string], attempt
 		// and the server's Retry-After delays the next attempt.
 		lease.Release()
 		return outcome{err: err, retry: true, wait: res.RetryAfter}
-	case provpkg.TierLongTransientBounded, provpkg.TierLongTransientInfinite:
+	case provpkg.TierLongTransientBounded:
 		// A used-up quota will not recover within this call, so only another
 		// key can help.
 		lease.MarkCooldown(provpkg.TierPolicy{Cooldown: r.QuotaCooldown, HonorRetryAfter: true}, res.RetryAfter)
