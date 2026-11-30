@@ -143,8 +143,9 @@ func TestSameOriginClientRefusesCrossOrigin(t *testing.T) {
 	}
 }
 
+// Not parallel: it uses http.DefaultTransport, whose pooled connections any
+// concurrent srv.Close drops mid-request.
 func TestSameOriginClientRechecksAfterCallerCheckRedirect(t *testing.T) {
-	t.Parallel()
 	tests := []struct {
 		name string
 		// rewrite runs inside the caller's CheckRedirect; host is the sink's.
@@ -172,7 +173,6 @@ func TestSameOriginClientRechecksAfterCallerCheckRedirect(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			sink, hits := newSink(t)
 			srv := serve(t, routes{rootPath: redirectTo(nextPath), nextPath: redirectTo(sink.URL)})
 			caller := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -187,8 +187,9 @@ func TestSameOriginClientRechecksAfterCallerCheckRedirect(t *testing.T) {
 	}
 }
 
+// Not parallel: it uses http.DefaultTransport, whose pooled connections any
+// concurrent srv.Close drops mid-request.
 func TestSameOriginClientFollowsSameOrigin(t *testing.T) {
-	t.Parallel()
 	const okBody = "ok"
 	accept := func(*http.Request, []*http.Request) error { return nil }
 	reject := func(*http.Request, []*http.Request) error { return errTest }
@@ -205,7 +206,6 @@ func TestSameOriginClientFollowsSameOrigin(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			ok := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 				if _, err := io.WriteString(rw, okBody); err != nil {
 					t.Errorf("WriteString() = %v", err)
@@ -225,8 +225,9 @@ func TestSameOriginClientFollowsSameOrigin(t *testing.T) {
 	}
 }
 
+// Not parallel: it uses http.DefaultTransport, whose pooled connections any
+// concurrent srv.Close drops mid-request.
 func TestSameOriginClientStopsRedirectLoop(t *testing.T) {
-	t.Parallel()
 	tests := []struct {
 		name   string
 		client *http.Client
@@ -239,7 +240,6 @@ func TestSameOriginClientStopsRedirectLoop(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			var loop counter
 			srv := serve(t, routes{rootPath: loop.count(redirectTo(rootPath))})
 
@@ -258,8 +258,9 @@ func TestSameOriginClientStopsRedirectLoop(t *testing.T) {
 	}
 }
 
+// Not parallel: it uses http.DefaultTransport, whose pooled connections any
+// concurrent srv.Close drops mid-request.
 func TestSameOriginClientTimeout(t *testing.T) {
-	t.Parallel()
 	const (
 		callerTimeout = time.Minute
 		timeout       = time.Second
@@ -274,7 +275,6 @@ func TestSameOriginClientTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			caller := &http.Client{Timeout: callerTimeout}
 
 			got := SameOriginClient(caller, tt.timeout)
