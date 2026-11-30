@@ -23,6 +23,8 @@ components:
     in: pkg/llmjson/**
   provider:
     in: pkg/provider/**
+  embedding:
+    in: pkg/provider/internal/embedding/**
   gemini:
     in: pkg/provider/gemini/**
   openai:
@@ -117,6 +119,14 @@ deps:
       - trace
       - httputil
       - provider
+
+  # embedding is the embedders' shared retry code; Go's internal rule limits its importers.
+  embedding:
+    anyProjectDeps: false
+    anyVendorDeps: true
+    mayDependOn:
+      - provider
+      - embedding
 
   gemini:
     anyProjectDeps: false
