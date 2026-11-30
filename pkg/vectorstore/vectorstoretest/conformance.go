@@ -40,6 +40,12 @@ const (
 	idZebra   = "zebra"
 )
 
+// nonmatchingFilter matches no seeded item, so a filtered query would return
+// nothing; validation and cancellation must still be reported.
+func nonmatchingFilter() map[string]string {
+	return map[string]string{"absent": "absent"}
+}
+
 // RunStoreConformance runs the shared [Store] behavioral contract against a
 // store produced by newStore. newStore must return a fresh, empty store each
 // call and may use tb.TempDir()/tb.Cleanup for resources.
@@ -243,17 +249,22 @@ func testNearestWithMetadata(t *testing.T, newStore func(tb testing.TB) Store) {
 		{ID: idNorth, Vector: vectorstore.Vector{0, 1}, Metadata: map[string]string{keyKind: kindGroup, keyLang: ""}},
 		{ID: idZebra, Vector: vectorstore.Vector{1, 1}},
 	}
+	matching := func(filter map[string]string) []vectorstore.NearestOption {
+		return []vectorstore.NearestOption{vectorstore.WithMetadata(filter)}
+	}
+	everyID := []string{idEast, idAlpha, idZebra, idNorth}
 	tests := []struct {
 		name    string
-		filter  map[string]string
+		opts    []vectorstore.NearestOption
 		limit   int
 		wantIDs []string
 	}{
-		{name: "nil_filter_matches_every_item", limit: 4, wantIDs: []string{idEast, idAlpha, idZebra, idNorth}},
-		{name: "limit_counts_only_matching_items", filter: map[string]string{keyKind: kindGroup}, limit: 2, wantIDs: []string{idAlpha, idNorth}},
-		{name: "every_filter_key_must_match", filter: map[string]string{keyKind: kindGroup, keyLang: langEn}, limit: 4, wantIDs: []string{idAlpha}},
-		{name: "empty_value_needs_the_key", filter: map[string]string{keyLang: ""}, limit: 4, wantIDs: []string{idNorth}},
-		{name: "no_matching_item", filter: map[string]string{keyKind: "video"}, limit: 4},
+		{name: "nil_filter_matches_every_item", opts: matching(nil), limit: 4, wantIDs: everyID},
+		{name: "nil_option_is_skipped", opts: []vectorstore.NearestOption{nil}, limit: 4, wantIDs: everyID},
+		{name: "limit_counts_only_matching_items", opts: matching(map[string]string{keyKind: kindGroup}), limit: 2, wantIDs: []string{idAlpha, idNorth}},
+		{name: "every_filter_key_must_match", opts: matching(map[string]string{keyKind: kindGroup, keyLang: langEn}), limit: 4, wantIDs: []string{idAlpha}},
+		{name: "empty_value_needs_the_key", opts: matching(map[string]string{keyLang: ""}), limit: 4, wantIDs: []string{idNorth}},
+		{name: "no_matching_item", opts: matching(map[string]string{keyKind: "video"}), limit: 4},
 	}
 
 	for _, tc := range tests {
@@ -262,12 +273,12 @@ func testNearestWithMetadata(t *testing.T, newStore func(tb testing.TB) Store) {
 			s := newStore(t)
 			mustAdd(t, s, seed...)
 
-			got, err := s.Nearest(t.Context(), vectorstore.Vector{1, 0}, tc.limit, vectorstore.WithMetadata(tc.filter))
+			got, err := s.Nearest(t.Context(), vectorstore.Vector{1, 0}, tc.limit, tc.opts...)
 			if err != nil {
-				t.Fatalf("Nearest(WithMetadata(%v)) = %v, want nil", tc.filter, err)
+				t.Fatalf("Nearest(%d) = %v, want nil", tc.limit, err)
 			}
 			if diff := cmp.Diff(tc.wantIDs, neighborIDs(got)); diff != "" {
-				t.Errorf("Nearest(WithMetadata(%v), %d) IDs (-want +got):\n%s", tc.filter, tc.limit, diff)
+				t.Errorf("Nearest(%d) IDs (-want +got):\n%s", tc.limit, diff)
 			}
 		})
 	}
@@ -563,9 +574,15 @@ func testDimensionPinning(t *testing.T, newStore func(tb testing.TB) Store) {
 }
 
 // testNearestErrors checks that Nearest rejects invalid limits, invalid query
-// vectors, and mismatched query dimensions with the matching sentinel error.
+// vectors, and mismatched query dimensions with the matching sentinel error,
+// even when a filter matches nothing and the query would return no neighbors.
 func testNearestErrors(t *testing.T, newStore func(tb testing.TB) Store) {
 	t.Parallel()
+
+	optionSets := map[string][]vectorstore.NearestOption{
+		"no_options":         nil,
+		"nonmatching_filter": {vectorstore.WithMetadata(nonmatchingFilter())},
+	}
 
 	seed := []vectorstore.Item{{ID: "a", Vector: vectorstore.Vector{1, 0}}}
 	tests := []struct {
@@ -609,9 +626,11 @@ func testNearestErrors(t *testing.T, newStore func(tb testing.TB) Store) {
 				mustAdd(t, s, seed...)
 			}
 
-			_, err := s.Nearest(t.Context(), tc.query, tc.limit)
-			if diff := cmp.Diff(tc.want, err, cmpopts.EquateErrors()); diff != "" {
-				t.Errorf("Nearest(%v, %d) error mismatch (-want +got):\n%s", tc.query, tc.limit, diff)
+			for name, opts := range optionSets {
+				_, err := s.Nearest(t.Context(), tc.query, tc.limit, opts...)
+				if diff := cmp.Diff(tc.want, err, cmpopts.EquateErrors()); diff != "" {
+					t.Errorf("Nearest(%v, %d) with %s error mismatch (-want +got):\n%s", tc.query, tc.limit, name, diff)
+				}
 			}
 		})
 	}
@@ -788,6 +807,10 @@ func testContextCancellation(t *testing.T, newStore func(tb testing.TB) Store) {
 		_, err := s.Nearest(ctx, vectorstore.Vector{1, 0}, 1)
 		return err
 	}
+	nearestFilteredOp := func(ctx context.Context, s Store) error {
+		_, err := s.Nearest(ctx, vectorstore.Vector{1, 0}, 1, vectorstore.WithMetadata(nonmatchingFilter()))
+		return err
+	}
 
 	tests := []struct {
 		name    string
@@ -822,6 +845,15 @@ func testContextCancellation(t *testing.T, newStore func(tb testing.TB) Store) {
 			seed:    true,
 			ctxFn:   canceledContext,
 			op:      nearestOp,
+			wantErr: context.Canceled,
+			probe:   vectorstore.Vector{1, 0},
+			wantIDs: []string{"a"},
+		},
+		{
+			name:    "nearest_with_nonmatching_filter_canceled",
+			seed:    true,
+			ctxFn:   canceledContext,
+			op:      nearestFilteredOp,
 			wantErr: context.Canceled,
 			probe:   vectorstore.Vector{1, 0},
 			wantIDs: []string{"a"},

@@ -98,10 +98,14 @@ func WithMetadata(filter map[string]string) NearestOption {
 	return func(o *NearestOptions) { o.Metadata = filter }
 }
 
-// NewNearestOptions applies opts in order to a zero NearestOptions.
+// NewNearestOptions applies opts in order to a zero NearestOptions, skipping
+// nil options so callers can build option lists conditionally.
 func NewNearestOptions(opts ...NearestOption) NearestOptions {
 	var o NearestOptions
 	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
 		opt(&o)
 	}
 	return o
