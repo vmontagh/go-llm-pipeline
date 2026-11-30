@@ -263,6 +263,16 @@ func TestEmbedder_RetryTiming(t *testing.T) {
 			wantErrIs: provpkg.ErrUnexpectedStatus,
 		},
 		{
+			name: "negative max means no cap",
+			opts: []ProviderOption{
+				WithMaxRetries(3),
+				WithRetryBackoff(100*time.Millisecond, -time.Second),
+			},
+			responses: []stubResp{{status: http.StatusInternalServerError, body: "boom"}},
+			wantWait:  (100 + 200 + 400) * time.Millisecond,
+			wantErrIs: provpkg.ErrUnexpectedStatus,
+		},
+		{
 			name: "base larger than max is clamped on the first retry",
 			opts: []ProviderOption{
 				WithMaxRetries(2),

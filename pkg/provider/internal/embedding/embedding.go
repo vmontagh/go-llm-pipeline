@@ -3,7 +3,6 @@
 package embedding
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -141,7 +140,7 @@ func (r *Retrier) waits() *stretchedBackOff {
 		backoff.WithInitialInterval(r.BaseBackoff),
 		backoff.WithMultiplier(backoffMultiplier),
 		backoff.WithRandomizationFactor(0),
-		backoff.WithMaxInterval(cmp.Or(r.MaxBackoff, noBackoffCap)),
+		backoff.WithMaxInterval(backoffCap(r.MaxBackoff)),
 		backoff.WithMaxElapsedTime(0),
 	)}
 }
@@ -238,4 +237,12 @@ func SleepContext(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// backoffCap treats a non-positive cap as no cap.
+func backoffCap(maxBackoff time.Duration) time.Duration {
+	if maxBackoff <= 0 {
+		return noBackoffCap
+	}
+	return maxBackoff
 }
