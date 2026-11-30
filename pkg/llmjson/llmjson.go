@@ -42,44 +42,50 @@ func Objects(text string) []string {
 		if strings.Count(text[i:start], codeFence)%2 == 1 {
 			inFence = !inFence
 		}
-		p := &parser{in: text, end: len(text), pos: start, fence: -1}
-		if inFence {
-			p.fence = closingFence(text, start)
-		}
+		p := &parser{in: text, end: len(text), pos: start, inFence: inFence}
 		if p.object(1) == ok {
 			objs = append(objs, string(p.out))
 			i = p.pos
 			continue
 		}
 		// Objects nested in a rejected one belong to it, so skip all of it.
-		i = max(p.pos, skipSpan(text, start))
+		i = max(p.pos, skipSpan(text, start, inFence))
 	}
 }
 
-// closingFence returns where the code fence enclosing an object that starts
-// at start ends, ignoring whitespace before the fence, or -1 if it does not.
-func closingFence(text string, start int) int {
-	n := strings.Index(text[start:], codeFence)
-	if n < 0 {
-		return -1
-	}
-	return len(strings.TrimRight(text[:start+n], spaceChars))
+// fenceLine reports whether s, which starts with a line break, continues with
+// a line that starts with a code fence. Only such a fence closes a fenced
+// block, so backticks inside a line of JSON stay part of it.
+func fenceLine(s string) bool {
+	s = strings.TrimPrefix(s, "\r")
+	s = strings.TrimPrefix(s, "\n")
+	return strings.HasPrefix(strings.TrimLeft(s, " \t"), codeFence)
 }
 
 // skipSpan returns the end of the brace-balanced span that starts at start,
-// or where a code fence or the text ends first. It recognizes strings, so
-// braces inside them do not count; an apostrophe starts a string only where a
-// key or value can, since prose uses it too.
-func skipSpan(text string, start int) int {
+// or where a code fence or the text ends first. Braces inside strings and
+// comments do not count. An apostrophe starts a string only where a key or
+// value can, since prose uses it too.
+func skipSpan(text string, start int, inFence bool) int {
 	depth := 0
 	var prev byte
 	for i := start; i < len(text); i++ {
-		c := text[i]
+		c, rest := text[i], text[i:]
 		switch {
-		case strings.HasPrefix(text[i:], codeFence):
+		case strings.HasPrefix(rest, codeFence):
 			return i
+		case strings.HasPrefix(rest, "//"):
+			i += newlineOrEnd(rest) - 1
+			continue
+		case strings.HasPrefix(rest, "/*"):
+			n := strings.Index(rest[2:], "*/")
+			if n < 0 {
+				return len(text)
+			}
+			i += n + len("/**/") - 1
+			continue
 		case c == '"' || c == '\'' && strings.IndexByte("{[,:", prev) >= 0:
-			i = stringEnd(text, i)
+			i = stringEnd(text, i, inFence)
 		case c == '{' || c == '[':
 			depth++
 		case c == '}' || c == ']':
@@ -96,14 +102,17 @@ func skipSpan(text string, start int) int {
 }
 
 // stringEnd returns the index of the quote that closes the string starting
-// at i, or the last index of text if the string is not closed.
-func stringEnd(text string, i int) int {
+// at i, or where the string is cut off: before a closing code fence in a
+// fenced block, or at the last index of text.
+func stringEnd(text string, i int, inFence bool) int {
 	quote := text[i]
 	for i++; i < len(text); i++ {
-		switch text[i] {
-		case '\\':
+		switch c := text[i]; {
+		case c == '\\':
 			i++
-		case quote:
+		case c == quote:
+			return i
+		case inFence && (c == '\r' || c == '\n') && fenceLine(text[i:]):
 			return i
 		}
 	}
@@ -120,11 +129,11 @@ const (
 )
 
 type parser struct {
-	in    string
-	end   int // a code fence ends the input early
-	fence int // where the enclosing code fence closes, or -1
-	pos   int
-	out   []byte
+	in      string
+	end     int  // a code fence ends the input early
+	inFence bool // the object starts inside a code fence
+	pos     int
+	out     []byte
 }
 
 func (p *parser) eof() bool { return p.pos >= p.end }
@@ -293,22 +302,10 @@ func (p *parser) value(depth int) result {
 }
 
 // str copies a quoted string as a JSON string. It reports false when the
-// input ends before the closing quote; the string is closed either way. A
-// string left open inside a code fence ends at the fence, so the fence and
-// text after it are not taken into the value.
+// input ends before the closing quote; the string is closed either way. In a
+// fenced block, a line starting with a code fence ends the input, so a string
+// left open does not take in the fence and the text after it.
 func (p *parser) str() bool {
-	start, mark := p.pos, len(p.out)
-	if p.copyString() {
-		return true
-	}
-	if start < p.fence && p.fence < p.end {
-		p.pos, p.out, p.end = start, p.out[:mark], p.fence
-		p.copyString()
-	}
-	return false
-}
-
-func (p *parser) copyString() bool {
 	quote := p.peek()
 	p.pos++
 	p.out = append(p.out, '"')
@@ -323,6 +320,8 @@ func (p *parser) copyString() bool {
 			if !p.escape(quote) {
 				p.pos = p.end
 			}
+		case p.inFence && (c == '\r' || c == '\n') && fenceLine(p.in[p.pos:p.end]):
+			p.end = p.pos
 		case c == '"':
 			p.pos++
 			p.out = append(p.out, `\"`...)
