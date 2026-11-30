@@ -1,6 +1,7 @@
 package vectorstore_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -34,6 +35,28 @@ func ExampleMemoryStore() {
 	// Output:
 	// cat 1.00
 	// kitten 0.99
+}
+
+// ExampleMemoryStore_WriteTo saves a store and loads it into another. A file
+// or object-storage writer works the same way as the buffer here.
+func ExampleMemoryStore_WriteTo() {
+	ctx := context.Background()
+	saved := vectorstore.NewMemoryStore()
+	if err := saved.Add(ctx, vectorstore.Item{ID: "cat", Vector: vectorstore.Vector{1, 0}}); err != nil {
+		log.Fatal(err)
+	}
+
+	var backup bytes.Buffer
+	if _, err := saved.WriteTo(&backup); err != nil {
+		log.Fatal(err)
+	}
+	loaded := vectorstore.NewMemoryStore()
+	if _, err := loaded.ReadFrom(&backup); err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println(loaded.Len())
+	// Output: 1
 }
 
 // ExampleFindDuplicates shows near-duplicate detection over a slice of items

@@ -25,4 +25,12 @@ var (
 	// ErrUnexpectedStatus is returned when the upstream API returns an
 	// unexpected status code.
 	ErrUnexpectedStatus = errors.New("unexpected status code returned")
+	// ErrEmptyInput is returned by an embedder when an input string is empty
+	// or a batch has no inputs.
+	ErrEmptyInput = errors.New("empty input")
+	// ErrEmptyModel is returned by an embedder built without a model name.
+	ErrEmptyModel = errors.New("empty model")
+	// ErrDimensionMismatch is returned when a batch of embeddings mixes
+	// dimensions, which would make similarity scores meaningless.
+	ErrDimensionMismatch = errors.New("dimension mismatch")
 )
