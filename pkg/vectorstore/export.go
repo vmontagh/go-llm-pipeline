@@ -1,0 +1,106 @@
+package vectorstore
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+)
+
+// exportVersion identifies the WriteTo encoding; ReadFrom rejects any other.
+const exportVersion = 1
+
+type exportFile struct {
+	Version   int          `json:"version"`
+	Dimension int          `json:"dimension"`
+	Items     []exportItem `json:"items"`
+}
+
+type exportItem struct {
+	ID       string            `json:"id"`
+	Vector   Vector            `json:"vector"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// WriteTo writes the store's dimension and items to w as versioned JSON. Items
+// are ordered by ID, so stores with equal contents write identical bytes. It
+// implements [io.WriterTo]; read the data back with ReadFrom.
+func (s *MemoryStore) WriteTo(w io.Writer) (int64, error) {
+	data, err := json.Marshal(s.export())
+	if err != nil {
+		return 0, fmt.Errorf("exporting store: %w", err)
+	}
+	n, err := w.Write(data)
+	if err != nil {
+		return int64(n), fmt.Errorf("exporting store: %w", err)
+	}
+	return int64(n), nil
+}
+
+// export copies the store under the read lock. Stored slices and maps are never
+// mutated in place, so sharing them with the encoder is safe.
+func (s *MemoryStore) export() exportFile {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := make([]exportItem, 0, len(s.items))
+	for _, e := range s.items {
+		items = append(items, exportItem(e.item))
+	}
+	slices.SortFunc(items, func(a, b exportItem) int { return strings.Compare(a.ID, b.ID) })
+	return exportFile{Version: exportVersion, Dimension: s.dim, Items: items}
+}
+
+// ReadFrom reads r to EOF and replaces the store's contents with data written
+// by WriteTo. It validates the whole input first, so on error the store is
+// unchanged. It returns ErrUnsupportedVersion for another encoding version and
+// the same item errors as AddBatch, plus ErrDuplicateID. It implements
+// [io.ReaderFrom].
+func (s *MemoryStore) ReadFrom(r io.Reader) (int64, error) {
+	data, err := io.ReadAll(r)
+	n := int64(len(data))
+	if err != nil {
+		return n, fmt.Errorf("importing store: %w", err)
+	}
+	var f exportFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return n, fmt.Errorf("importing store: %w", err)
+	}
+	entries, err := f.entries()
+	if err != nil {
+		return n, fmt.Errorf("importing store: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dim = f.Dimension
+	s.items = entries
+	return n, nil
+}
+
+// entries validates f and returns its items keyed by ID with cached unit
+// vectors.
+func (f exportFile) entries() (map[string]entry, error) {
+	if f.Version != exportVersion {
+		return nil, fmt.Errorf("%w: %d", ErrUnsupportedVersion, f.Version)
+	}
+	if f.Dimension < 0 {
+		return nil, fmt.Errorf("%w: negative dimension %d", ErrDimensionMismatch, f.Dimension)
+	}
+	items := make([]Item, len(f.Items))
+	for i, it := range f.Items {
+		items[i] = Item(it)
+	}
+	normalized, err := normalizeItems(items)
+	if err != nil {
+		return nil, err
+	}
+	entries := make(map[string]entry, len(items))
+	for i, item := range items {
+		if len(item.Vector) != f.Dimension {
+			return nil, fmt.Errorf("item %q: %w: got %d, want %d", item.ID, ErrDimensionMismatch, len(item.Vector), f.Dimension)
+		}
+		entries[item.ID] = entry{item: item, normalized: normalized[i]}
+	}
+	return entries, nil
+}

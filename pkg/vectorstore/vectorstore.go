@@ -51,6 +51,9 @@ var (
 	// ErrNilMetric is returned when [ClusterByDistance] is called with a nil
 	// metric, which has no distance to evaluate.
 	ErrNilMetric = errors.New("nil metric")
+	// ErrUnsupportedVersion is returned by [MemoryStore.ReadFrom] when the
+	// input was written in an encoding version it does not read.
+	ErrUnsupportedVersion = errors.New("unsupported version")
 )
 
 // Vector is an embedding vector. Callers pass raw vectors; stores and helpers
