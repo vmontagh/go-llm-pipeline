@@ -36,6 +36,8 @@ import (
 	sqlite3 "modernc.org/sqlite"
 	sqlitelib "modernc.org/sqlite/lib"
 
+	"github.com/cenkalti/backoff/v4"
+
 	"github.com/vmontagh/go-llm-pipeline/pkg/vectorstore"
 )
 
@@ -241,21 +243,6 @@ func Open(ctx context.Context, path string, opts ...Option) (*Store, error) {
 	return &Store{db: db, dbFile: file}, nil
 }
 
-// pingRetryBackoff returns how long to wait before the next ping retry and
-// whether to retry at all, given the time left before the busy-timeout
-// deadline. It caps the wait at the remaining time so a busy_timeout shorter
-// than pingRetryDelay is still honored, and reports no retry once the deadline
-// has passed.
-func pingRetryBackoff(remaining time.Duration) (time.Duration, bool) {
-	if remaining <= 0 {
-		return 0, false
-	}
-	if remaining < pingRetryDelay {
-		return remaining, true
-	}
-	return pingRetryDelay, true
-}
-
 // pingWithRetry verifies the connection, retrying while the first connection's
 // WAL journal-mode conversion loses a brief exclusive-lock race to a competing
 // opener. SQLite reports that race as SQLITE_BUSY without honoring busy_timeout,
@@ -263,24 +250,32 @@ func pingRetryBackoff(remaining time.Duration) (time.Duration, bool) {
 // already in WAL mode and a retry's journal_mode pragma is a no-op. Retries are
 // bounded by busyTimeout so a genuinely stuck lock still surfaces an error.
 func pingWithRetry(ctx context.Context, db *sql.DB, busyTimeout time.Duration) error {
-	deadline := time.Now().Add(busyTimeout)
-	for {
-		err := db.PingContext(ctx)
-		if err == nil || !isSQLiteBusy(err) {
-			return err
+	return retryWhile(ctx, db.PingContext, isSQLiteBusy, busyTimeout)
+}
+
+// retryWhile runs op every pingRetryDelay while transient reports its error,
+// giving up once another wait would pass limit or ctx is done.
+func retryWhile(ctx context.Context, op func(context.Context) error, transient func(error) bool, limit time.Duration) error {
+	attempt := func() error {
+		err := op(ctx)
+		if err != nil && !transient(err) {
+			return backoff.Permanent(err)
 		}
-		delay, retry := pingRetryBackoff(time.Until(deadline))
-		if !retry {
-			return err
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return fmt.Errorf("pinging sqlite store: %w", ctx.Err())
-		case <-timer.C:
-		}
+		return err
 	}
+	if limit <= 0 {
+		return attempt()
+	}
+	b := backoff.NewExponentialBackOff(
+		backoff.WithInitialInterval(pingRetryDelay),
+		backoff.WithMultiplier(1),
+		backoff.WithRandomizationFactor(0),
+		backoff.WithMaxElapsedTime(limit),
+	)
+	if err := backoff.Retry(attempt, backoff.WithContext(b, ctx)); err != nil {
+		return fmt.Errorf("retrying while busy: %w", err)
+	}
+	return nil
 }
 
 // isSQLiteBusy reports whether err is a SQLITE_BUSY error from the driver,
