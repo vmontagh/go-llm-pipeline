@@ -43,6 +43,8 @@ func TestObjects(t *testing.T) {
 		{name: "invalid_escapes_keep_their_backslash", in: `{"p":"C:\data\u00zz"}`, want: []string{`{"p":"C:\\data\\u00zz"}`}},
 		{name: "control_characters_are_escaped", in: "{\"a\":\"x\ny\tz\x01\"}", want: []string{`{"a":"x\ny\tz\u0001"}`}},
 		{name: "array_closed_by_a_brace", in: `{"a":[1,2}`, want: []string{`{"a":[1,2]}`}},
+		{name: "bracket_after_the_outer_object_rejects_it", in: `{"a":1] "n":{"b":2}}`},
+		{name: "bracket_closing_a_nested_and_the_outer_object_rejects_it", in: `{"a":{"b":1]] "n":{"c":2}}`},
 		{name: "object_closed_by_a_bracket", in: `{"a":[{"b":1]}`, want: []string{`{"a":[{"b":1}]}`}},
 		{name: "truncated_string_is_closed", in: `{"a":"par`, want: []string{`{"a":"par"}`}},
 		{name: "truncated_escape_is_dropped", in: `{"a":"x\u00`, want: []string{`{"a":"x"}`}},

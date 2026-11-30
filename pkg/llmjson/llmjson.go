@@ -18,6 +18,9 @@ import (
 // so output stays valid and hostile input cannot exhaust the stack.
 const maxDepth = 10_000
 
+// outermost is the depth of a top-level object.
+const outermost = 1
+
 // JSON punctuation and the other single characters the parser looks for.
 const (
 	objectOpen     = '{'
@@ -99,7 +102,7 @@ func Objects(text string) []string {
 			inFence = !inFence
 		}
 		p := &parser{in: text, end: len(text), pos: start, inFence: inFence}
-		if p.object(1) == ok {
+		if p.object(outermost) == ok {
 			objs = append(objs, string(p.out))
 			i = p.pos
 			continue
@@ -247,7 +250,8 @@ func (p *parser) array(depth int) result {
 // container parses an object or array whose opening character is at p.pos,
 // using elem for each member or element. A mismatched closer most likely means
 // this container's closer is missing, so it closes the container without
-// being consumed.
+// being consumed. At the outermost object nothing is left for it to close, so
+// the object is rejected rather than cut short.
 func (p *parser) container(depth int, closer, mismatched byte, elem func(depth int) result) result {
 	if depth > maxDepth {
 		return bad
@@ -265,6 +269,9 @@ func (p *parser) container(depth int, closer, mismatched byte, elem func(depth i
 			p.out = append(p.out, closer)
 			return ok
 		case mismatched:
+			if depth == outermost {
+				return bad
+			}
 			p.out = append(p.out, closer)
 			return ok
 		case comma:
