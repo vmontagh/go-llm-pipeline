@@ -195,7 +195,7 @@ func (r *Retriever) indexBatch(ctx context.Context, docs []Doc) error {
 	}
 	vectors, err := r.embed(ctx, texts)
 	if err != nil {
-		return err
+		return fmt.Errorf("batch starting at %q: %w", docs[0].ID, err)
 	}
 	items := make([]vectorstore.Item, len(docs))
 	for i, d := range docs {

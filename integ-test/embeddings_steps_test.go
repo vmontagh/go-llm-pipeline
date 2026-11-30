@@ -83,6 +83,9 @@ type embedWorld struct {
 	sqlite *sqlitestore.Store
 	// retriever indexes into store for the retrieval scenarios.
 	retriever *retrieval.Retriever
+	// model is the embedder's model; requests logs what the embedder sends.
+	model    string
+	requests *requestLog
 }
 
 // initializeScenario registers the Before hook and step definitions. Steps get
@@ -126,6 +129,8 @@ func (w *embedWorld) reset(scenario *godog.Scenario) {
 	w.original = nil
 	w.sqlite = nil
 	w.retriever = nil
+	w.model = ""
+	w.requests = nil
 }
 
 // liveHost returns the Ollama endpoint for the live lane.
@@ -161,8 +166,12 @@ func (w *embedWorld) anOllamaEmbedderForModel(t *testing.T, model string) error 
 	if !isFakeMode {
 		host = liveHost()
 	}
+	client := vcrtest.Client(t, w.cassette)
+	w.requests = &requestLog{base: client.Transport}
+	client.Transport = w.requests
+	w.model = model
 	w.embedder = ollama.NewEmbedder(host, model,
-		ollama.WithHTTPClient(vcrtest.Client(t, w.cassette)),
+		ollama.WithHTTPClient(client),
 		ollama.WithHTTPClientTimeout(embedTimeout),
 	)
 	return nil

@@ -32,6 +32,7 @@ var (
 	errUnknownText = errors.New("unknown text")
 	errEmbed       = errors.New("embed failed")
 	errAdd         = errors.New("add failed")
+	errNearest     = errors.New("nearest failed")
 )
 
 // vectors maps each text the fake embedder knows to its 2-D embedding; the
@@ -84,10 +85,19 @@ func (f *fakeEmbedder) EmbedBatch(_ context.Context, inputs []string) ([][]float
 	return out, nil
 }
 
-// failingStore is a MemoryStore whose AddBatch fails with addErr when set.
+// failingStore is a MemoryStore whose AddBatch and Nearest fail with addErr
+// and nearestErr when set.
 type failingStore struct {
 	*vectorstore.MemoryStore
-	addErr error
+	addErr     error
+	nearestErr error
+}
+
+func (s failingStore) Nearest(ctx context.Context, v vectorstore.Vector, limit int, opts ...vectorstore.NearestOption) ([]vectorstore.Neighbor, error) {
+	if s.nearestErr != nil {
+		return nil, s.nearestErr
+	}
+	return s.MemoryStore.Nearest(ctx, v, limit, opts...)
 }
 
 func (s failingStore) AddBatch(ctx context.Context, items []vectorstore.Item) error {
@@ -106,21 +116,22 @@ var (
 
 // setup holds what a test configures on the retriever and its dependencies.
 type setup struct {
-	docs     []retrieval.Doc
-	opts     []retrieval.Option
-	embedder *fakeEmbedder
-	addErr   error
+	docs       []retrieval.Doc
+	opts       []retrieval.Option
+	embedder   *fakeEmbedder
+	addErr     error
+	nearestErr error
 }
 
 // newRetriever indexes s.docs into a fresh store and returns the retriever,
 // its embedder and the Index error.
-func newRetriever(t *testing.T, s setup) (*retrieval.Retriever, *fakeEmbedder, error) {
+func newRetriever(t *testing.T, s *setup) (*retrieval.Retriever, *fakeEmbedder, error) {
 	t.Helper()
 	e := s.embedder
 	if e == nil {
 		e = &fakeEmbedder{}
 	}
-	store := failingStore{MemoryStore: vectorstore.NewMemoryStore(), addErr: s.addErr}
+	store := failingStore{MemoryStore: vectorstore.NewMemoryStore(), addErr: s.addErr, nearestErr: s.nearestErr}
 	r := retrieval.New(e, store, s.opts...)
 	err := r.Index(t.Context(), s.docs)
 	return r, e, err
@@ -230,6 +241,13 @@ func TestRetrieve(t *testing.T) {
 			wantErr: errAdd,
 		},
 		{
+			name:    "nearestError",
+			setup:   setup{docs: []retrieval.Doc{apple}, nearestErr: errNearest},
+			k:       1,
+			want:    retrieveResult{EmbedCalls: 2, MaxInFlight: 1},
+			wantErr: errNearest,
+		},
+		{
 			name:    "invalidLimit",
 			setup:   setup{docs: []retrieval.Doc{apple}},
 			want:    retrieveResult{EmbedCalls: 1, MaxInFlight: 1},
@@ -239,7 +257,7 @@ func TestRetrieve(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := runRetrieve(t, tt.setup, tt.k, tt.filter)
+			got, err := runRetrieve(t, &tt.setup, tt.k, tt.filter)
 
 			if diff := cmp.Diff(tt.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("Index then Retrieve(k=%d) error mismatch (-want +got):\n%s", tt.k, diff)
@@ -260,7 +278,7 @@ type retrieveResult struct {
 
 // runRetrieve indexes s.docs and retrieves the k nearest to query inside a
 // synctest bubble, so an embedder delay costs no real time.
-func runRetrieve(t *testing.T, s setup, k int, filter []vectorstore.NearestOption) (retrieveResult, error) {
+func runRetrieve(t *testing.T, s *setup, k int, filter []vectorstore.NearestOption) (retrieveResult, error) {
 	t.Helper()
 	var got retrieveResult
 	var err error
@@ -331,7 +349,7 @@ func TestAugment(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			r, _, err := newRetriever(t, tt.setup)
+			r, _, err := newRetriever(t, &tt.setup)
 			if err != nil {
 				t.Fatalf("Index: %v", err)
 			}
