@@ -688,13 +688,13 @@ func TestGuardUsesReadyKey(t *testing.T) {
 		cool     bool // the leased key enters cooldown before the call
 		wantWait bool // the call waits for the cooldown to end
 		cancel   bool // the call is canceled while waiting instead
-		release  bool // another lease on the key is released while waiting instead
+		release  bool // another lease on the key is released first, which must not end the wait
 		want     outcome
 	}{
 		{name: "keyReady", keys: []string{"a", "b"}, want: outcome{Result: okResult, Keys: []string{"a"}}},
 		{name: "keyCooledSwapped", keys: []string{"a", "b"}, cool: true, want: outcome{Result: okResult, Keys: []string{"b"}}},
 		{name: "allKeysCooledWaits", keys: []string{"a"}, cool: true, wantWait: true, want: outcome{Result: okResult, Keys: []string{"a"}}},
-		{name: "keyReleasedWakesWaiter", keys: []string{"a"}, cool: true, wantWait: true, release: true, want: outcome{Result: okResult, Keys: []string{"a"}}},
+		{name: "otherReleaseKeepsCooldown", keys: []string{"a"}, cool: true, wantWait: true, release: true, want: outcome{Result: okResult, Keys: []string{"a"}}},
 		{
 			name: "canceledWhileKeyCooling", keys: []string{"a"}, cool: true, wantWait: true, cancel: true,
 			want: outcome{Result: provider.CallResult{Outcome: provider.OutcomeTerminal, Err: context.Canceled}, Cooling: true},
@@ -719,12 +719,12 @@ func TestGuardUsesReadyKey(t *testing.T) {
 			go func() { done <- f.guard.Call(ctx, lease, "", nil) }()
 			if tt.wantWait {
 				<-f.metrics.waited
-				switch {
-				case tt.cancel:
-					cancel()
-				case tt.release:
+				if tt.release {
 					other.Release()
-				default:
+				}
+				if tt.cancel {
+					cancel()
+				} else {
 					f.clock.advance(cooldown)
 				}
 			}
