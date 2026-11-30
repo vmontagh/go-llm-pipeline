@@ -20,15 +20,16 @@ const (
 	testModel = "text-embedding-3-small"
 )
 
-// sentRequest is what the embedder sent.
+// sentRequest is the last request the embedder sent and how many it sent.
 type sentRequest struct {
-	Path string
-	Auth string
-	Body string
+	Calls int
+	Path  string
+	Auth  string
+	Body  string
 }
 
 // replyingClient returns a client that answers every request with status
-// and body, and records the last request in sent.
+// and body, and records the requests in sent.
 func replyingClient(t *testing.T, status int, body string, sent *sentRequest) *http.Client {
 	t.Helper()
 	return &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
@@ -36,7 +37,7 @@ func replyingClient(t *testing.T, status int, body string, sent *sentRequest) *h
 		if err != nil {
 			t.Errorf("reading request body: %v", err)
 		}
-		*sent = sentRequest{Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: string(b)}
+		*sent = sentRequest{Calls: sent.Calls + 1, Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: string(b)}
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 	})}
 }
@@ -48,7 +49,7 @@ func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { retur
 func TestEmbedderEmbedBatch(t *testing.T) {
 	t.Parallel()
 	const okBody = `{"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}`
-	wantSent := sentRequest{Path: "/v1/embeddings", Auth: "Bearer " + testKey, Body: `{"model":"text-embedding-3-small","input":["a","b"]}`}
+	wantSent := sentRequest{Calls: 1, Path: "/v1/embeddings", Auth: "Bearer " + testKey, Body: `{"model":"text-embedding-3-small","input":["a","b"]}`}
 	type result struct {
 		Embeddings [][]float64
 		Sent       sentRequest
@@ -64,6 +65,11 @@ func TestEmbedderEmbedBatch(t *testing.T) {
 		{name: "vectors_in_input_order", body: okBody, want: result{Embeddings: [][]float64{{1, 0}, {0, 1}}, Sent: wantSent}},
 		{name: "empty_input", inputs: []string{"a", ""}, want: result{Err: provpkg.ErrEmptyInput}},
 		{name: "bad_request", status: http.StatusBadRequest, body: `{"error":{"message":"bad"}}`, want: result{Sent: wantSent, Err: provpkg.ErrUnexpectedStatus}},
+		{
+			name: "used_up_quota_is_not_retried", status: http.StatusTooManyRequests,
+			body: `{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}`,
+			want: result{Sent: wantSent, Err: provpkg.ErrQuotaExceeded},
+		},
 		{name: "malformed_json", body: `{"data":`, want: result{Sent: wantSent, Err: provpkg.ErrInvalidResponsePart}},
 		{name: "index_out_of_range", body: `{"data":[{"index":0,"embedding":[1,0]},{"index":2,"embedding":[0,1]}]}`, want: result{Sent: wantSent, Err: provpkg.ErrInvalidResponsePart}},
 		{name: "repeated_index", body: `{"data":[{"index":0,"embedding":[1,0]},{"index":0,"embedding":[0,1]}]}`, want: result{Sent: wantSent, Err: provpkg.ErrInvalidResponsePart}},

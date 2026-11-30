@@ -81,7 +81,8 @@ func (c *fakeClock) sleep(ctx context.Context, d time.Duration) error {
 	return ctx.Err()
 }
 
-// statusClassifier treats 500 as a server error and 429 as a rate limit.
+// statusClassifier treats 500 as a server error, 429 as a rate limit and
+// 402 as a used-up quota.
 type statusClassifier struct{}
 
 func (statusClassifier) ClassifyError(in provpkg.ClassifyInput, _ provpkg.RetryContext) provpkg.ErrorTier {
@@ -90,22 +91,29 @@ func (statusClassifier) ClassifyError(in provpkg.ClassifyInput, _ provpkg.RetryC
 		return provpkg.TierShortTransient
 	case http.StatusTooManyRequests:
 		return provpkg.TierShortRateLimit
+	case http.StatusPaymentRequired:
+		return provpkg.TierLongTransientBounded
 	default:
 		return provpkg.TierTerminal
 	}
 }
 
 func (statusClassifier) EnrichError(tier provpkg.ErrorTier, rawErr error, _ []byte) error {
-	if tier == provpkg.TierShortRateLimit {
+	switch tier {
+	case provpkg.TierShortRateLimit:
 		return fmt.Errorf("%w: %w", provpkg.ErrRateLimitExceeded, rawErr)
+	case provpkg.TierLongTransientBounded:
+		return fmt.Errorf("%w: %w", provpkg.ErrQuotaExceeded, rawErr)
+	default:
+		return rawErr
 	}
-	return rawErr
 }
 
 const (
 	baseBackoff = time.Second
 	maxBackoff  = 3 * time.Second
 	retryAfter  = 7 * time.Second
+	quotaWait   = time.Hour
 )
 
 var (
@@ -114,6 +122,8 @@ var (
 	succeeded   = attemptResult{embeddings: vectors, res: provpkg.CallResult{Outcome: provpkg.OutcomeSuccess}}
 	serverError = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusInternalServerError, Err: provpkg.ErrUnexpectedStatus}}
 	rateLimited = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusTooManyRequests, Err: provpkg.ErrUnexpectedStatus}}
+	quotaUsed   = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusPaymentRequired, Err: provpkg.ErrUnexpectedStatus}}
+	retryLater  = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusTooManyRequests, RetryAfter: retryAfter}}
 	badRequest  = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusBadRequest, Err: provpkg.ErrUnexpectedStatus}}
 	// unreadable is terminal even though its status alone would be retried.
 	unreadable = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeTerminal, StatusCode: http.StatusInternalServerError, Err: provpkg.ErrInvalidResponsePart}}
@@ -138,12 +148,13 @@ func newRetrier(t *testing.T, keys []string, maxRetries int, cooled time.Duratio
 		lease.MarkCooldown(provpkg.TierPolicy{Cooldown: cooled}, 0)
 	}
 	return &embedding.Retrier{
-		Keys:        pool,
-		Classifier:  statusClassifier{},
-		MaxRetries:  maxRetries,
-		BaseBackoff: baseBackoff,
-		MaxBackoff:  maxBackoff,
-		Sleep:       clk.sleep,
+		Keys:          pool,
+		Classifier:    statusClassifier{},
+		MaxRetries:    maxRetries,
+		BaseBackoff:   baseBackoff,
+		MaxBackoff:    maxBackoff,
+		QuotaCooldown: quotaWait,
+		Sleep:         clk.sleep,
 	}, clk
 }
 
@@ -177,14 +188,34 @@ func TestRetrierDo(t *testing.T) {
 			want:     result{Embeddings: vectors, Keys: []string{"k1", "k2"}, Sleeps: []time.Duration{baseBackoff}, Available: 2},
 		},
 		{
-			name: "retry_after_is_honored", keys: []string{"k1"}, maxRetries: 1,
-			attempts: []attemptResult{{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusTooManyRequests, RetryAfter: retryAfter}}, succeeded},
-			want:     result{Embeddings: vectors, Keys: []string{"k1", "k1"}, Sleeps: []time.Duration{retryAfter}, Available: 1},
+			name: "retry_after_cools_the_only_key", keys: []string{"k1"}, maxRetries: 1,
+			attempts: []attemptResult{retryLater, succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1", "k1"}, Sleeps: []time.Duration{baseBackoff, retryAfter - baseBackoff}, Available: 1},
+		},
+		{
+			name: "retry_after_does_not_delay_another_key", keys: []string{"k1", "k2"}, maxRetries: 1,
+			attempts: []attemptResult{retryLater, succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1", "k2"}, Sleeps: []time.Duration{baseBackoff}, Available: 1},
 		},
 		{
 			name: "waits_for_a_cooling_key", keys: []string{"k1"}, maxRetries: 1, cooled: retryAfter,
 			attempts: []attemptResult{succeeded},
 			want:     result{Embeddings: vectors, Keys: []string{"k1"}, Sleeps: []time.Duration{retryAfter}, Available: 1},
+		},
+		{
+			name: "waiting_for_a_key_does_not_use_a_retry", keys: []string{"k1"}, maxRetries: 2, cooled: retryAfter,
+			attempts: []attemptResult{serverError, serverError, succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1", "k1", "k1"}, Sleeps: []time.Duration{retryAfter, baseBackoff, 2 * baseBackoff}, Available: 1},
+		},
+		{
+			name: "used_up_quota_switches_key", keys: []string{"k1", "k2"}, maxRetries: 1,
+			attempts: []attemptResult{quotaUsed, succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1", "k2"}, Sleeps: []time.Duration{baseBackoff}, Available: 1},
+		},
+		{
+			name: "used_up_quota_on_the_last_key_is_returned", keys: []string{"k1"}, maxRetries: 2,
+			attempts: []attemptResult{quotaUsed},
+			want:     result{Keys: []string{"k1"}, Err: provpkg.ErrQuotaExceeded},
 		},
 		{
 			name: "backoff_doubles_up_to_the_cap", keys: []string{"k1"}, maxRetries: 3,
@@ -217,6 +248,9 @@ func TestRetrierDo(t *testing.T) {
 			var keys []string
 
 			embs, err := r.Do(t.Context(), len(vectors), func(_ context.Context, lease *provpkg.Lease[string]) ([][]float64, provpkg.CallResult) {
+				if len(keys) == len(tc.attempts) {
+					t.Fatalf("Do() sent more than %d requests", len(tc.attempts))
+				}
 				a := tc.attempts[len(keys)]
 				keys = append(keys, lease.Value)
 				return a.embeddings, a.res

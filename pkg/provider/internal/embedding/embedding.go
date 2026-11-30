@@ -16,6 +16,9 @@ const (
 	DefaultMaxRetries  = 2
 	DefaultBaseBackoff = 200 * time.Millisecond
 	DefaultMaxBackoff  = 5 * time.Second
+	// DefaultQuotaCooldown parks a key whose quota is used up. It matches the
+	// TierLongTransientBounded cooldown in policy.DefaultRetryPolicy.
+	DefaultQuotaCooldown = time.Hour
 )
 
 // Validate returns every problem with model and inputs, joined.
@@ -74,8 +77,10 @@ type Retrier struct {
 	MaxRetries  int
 	BaseBackoff time.Duration
 	// MaxBackoff caps the growing backoff; zero means no cap. A longer
-	// Retry-After from the server still wins.
+	// Retry-After on a server error still wins.
 	MaxBackoff time.Duration
+	// QuotaCooldown parks a key whose quota is used up.
+	QuotaCooldown time.Duration
 	// Sleep waits for d or until ctx is done.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
@@ -103,29 +108,43 @@ func (r *Retrier) Do(ctx context.Context, wantN int, attempt Attempt) ([][]float
 				backoff = min(backoff, r.MaxBackoff)
 			}
 		}
-		t := r.try(ctx, i, backoff, attempt)
-		if !t.retry {
-			if t.err != nil {
-				return nil, t.err
-			}
-			return Check(t.embeddings, wantN)
+		lease, err := r.acquire(ctx, lastErr)
+		if err != nil {
+			return nil, err
 		}
-		lastErr = t.err
-		backoff = max(backoff, t.wait)
+		o := r.try(ctx, lease, i, backoff, attempt)
+		if !o.retry {
+			if o.err != nil {
+				return nil, o.err
+			}
+			return Check(o.embeddings, wantN)
+		}
+		lastErr = o.err
+		backoff = max(backoff, o.wait)
 	}
 	return nil, fmt.Errorf("retry budget exhausted after %d attempts: %w", r.MaxRetries+1, lastErr)
 }
 
-// try runs one attempt. backoff is the key cooldown after a rate limit
-// without a Retry-After hint.
-func (r *Retrier) try(ctx context.Context, attemptIdx int, backoff time.Duration, attempt Attempt) outcome {
-	lease, err := r.Keys.Acquire(ctx)
-	if errors.Is(err, provpkg.ErrAllKeysCoolingDown) {
-		return outcome{err: err, retry: true, wait: r.Keys.MinCooldown()}
+// acquire leases a key. Waiting for a cooling key does not use up a retry,
+// because no request is sent.
+func (r *Retrier) acquire(ctx context.Context, lastErr error) (*provpkg.Lease[string], error) {
+	for {
+		lease, err := r.Keys.Acquire(ctx)
+		if !errors.Is(err, provpkg.ErrAllKeysCoolingDown) {
+			if err != nil {
+				return nil, fmt.Errorf("acquiring key: %w", errors.Join(err, lastErr))
+			}
+			return lease, nil
+		}
+		if err := r.Sleep(ctx, r.Keys.MinCooldown()); err != nil {
+			return nil, fmt.Errorf("waiting for a key: %w", errors.Join(err, lastErr))
+		}
 	}
-	if err != nil {
-		return outcome{err: fmt.Errorf("acquiring key: %w", err)}
-	}
+}
+
+// try sends one request with lease and settles the lease. backoff is the
+// key cooldown after a rate limit without a longer Retry-After.
+func (r *Retrier) try(ctx context.Context, lease *provpkg.Lease[string], attemptIdx int, backoff time.Duration, attempt Attempt) outcome {
 	embeddings, res := attempt(ctx, lease)
 	if res.Outcome == provpkg.OutcomeSuccess {
 		lease.Release()
@@ -141,18 +160,26 @@ func (r *Retrier) try(ctx context.Context, attemptIdx int, backoff time.Duration
 		Body:       res.Body,
 		RetryAfter: res.RetryAfter,
 	}, provpkg.RetryContext{Attempt: attemptIdx})
-	err = r.Classifier.EnrichError(tier, res.Err, res.Body)
+	err := r.Classifier.EnrichError(tier, res.Err, res.Body)
 	switch tier {
 	case provpkg.TierTerminal:
 		lease.Release()
 		return outcome{err: err}
 	case provpkg.TierShortTransient:
-		// A server error is not the key's fault, so the key stays available.
+		// A server error is not the key's fault, so the key stays available
+		// and the server's Retry-After delays the next attempt.
 		lease.Release()
+		return outcome{err: err, retry: true, wait: res.RetryAfter}
+	case provpkg.TierLongTransientBounded, provpkg.TierLongTransientInfinite:
+		// A used-up quota will not recover within this call, so only another
+		// key can help.
+		lease.MarkCooldown(provpkg.TierPolicy{Cooldown: r.QuotaCooldown, HonorRetryAfter: true}, res.RetryAfter)
+		return outcome{err: err, retry: r.Keys.Available() > 0}
 	default:
-		lease.MarkCooldown(provpkg.TierPolicy{Cooldown: max(backoff, res.RetryAfter)}, 0)
+		// Retry-After cools only this key; another key can be used at once.
+		lease.MarkCooldown(provpkg.TierPolicy{Cooldown: backoff, HonorRetryAfter: true}, res.RetryAfter)
+		return outcome{err: err, retry: true}
 	}
-	return outcome{err: err, retry: true, wait: res.RetryAfter}
 }
 
 // SleepContext waits for d or until ctx is done, whichever comes first.

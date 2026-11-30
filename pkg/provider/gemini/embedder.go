@@ -49,12 +49,13 @@ func NewEmbedder(apiKeys []string, model string, opts ...ProviderOption) *Embedd
 	t, _ := NewProvider(apiKeys, opts...).(*transport) //nolint:errcheck // NewProvider always returns *transport.
 	t.model = model
 	return &Embedder{t: t, retrier: &embedding.Retrier{
-		Keys:        t.apiKeys,
-		Classifier:  t,
-		MaxRetries:  embedding.DefaultMaxRetries,
-		BaseBackoff: embedding.DefaultBaseBackoff,
-		MaxBackoff:  embedding.DefaultMaxBackoff,
-		Sleep:       embedding.SleepContext,
+		Keys:          t.apiKeys,
+		Classifier:    t,
+		MaxRetries:    embedding.DefaultMaxRetries,
+		BaseBackoff:   embedding.DefaultBaseBackoff,
+		MaxBackoff:    embedding.DefaultMaxBackoff,
+		QuotaCooldown: embedding.DefaultQuotaCooldown,
+		Sleep:         embedding.SleepContext,
 	}}
 }
 
