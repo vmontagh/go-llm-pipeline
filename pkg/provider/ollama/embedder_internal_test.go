@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -19,13 +20,12 @@ import (
 	provpkg "github.com/vmontagh/go-llm-pipeline/pkg/provider"
 )
 
-// newTestEmbedder returns an Embedder wired to rt with a no-op clock and zero
-// base backoff so retry paths run without real waits.
+// newTestEmbedder returns an Embedder wired to rt with zero backoff, so
+// retries do not wait.
 func newTestEmbedder(model string, rt roundTripFunc, opts ...ProviderOption) *Embedder {
 	opts = append([]ProviderOption{WithHTTPClient(&http.Client{Transport: rt})}, opts...)
 	e := NewEmbedder("http://ollama.test", model, opts...)
-	e.baseBackoff = 0
-	e.sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	e.retrier.BaseBackoff = 0
 	return e
 }
 
@@ -232,10 +232,8 @@ func TestEmbedder_ValidationJoinsAllFailures(t *testing.T) {
 	}
 }
 
-// TestEmbedder_RetryTiming verifies the retry loop's delay schedule using a
-// logical clock: the injected sleep records the durations it is asked to wait
-// instead of touching the wall clock, so the test asserts on backoff logic
-// rather than elapsed real time.
+// TestEmbedder_RetryTiming checks the total wait between retries. It runs in
+// a synctest bubble, so the waits use fake time.
 func TestEmbedder_RetryTiming(t *testing.T) {
 	t.Parallel()
 	const okBody = `{"embeddings":[[0.5]]}`
@@ -247,12 +245,12 @@ func TestEmbedder_RetryTiming(t *testing.T) {
 		readFails bool
 	}
 	tests := []struct {
-		name       string
-		opts       []ProviderOption
-		responses  []stubResp
-		wantDelays []time.Duration
-		wantErrIs  error
-		wantVec    []float64
+		name      string
+		opts      []ProviderOption
+		responses []stubResp
+		wantWait  time.Duration
+		wantErrIs error
+		wantVec   []float64
 	}{
 		{
 			name: "exponential backoff capped by max",
@@ -261,12 +259,7 @@ func TestEmbedder_RetryTiming(t *testing.T) {
 				WithRetryBackoff(100*time.Millisecond, 250*time.Millisecond),
 			},
 			responses: []stubResp{{status: http.StatusInternalServerError, body: "boom"}},
-			wantDelays: []time.Duration{
-				100 * time.Millisecond,
-				200 * time.Millisecond,
-				250 * time.Millisecond,
-				250 * time.Millisecond,
-			},
+			wantWait:  (100 + 200 + 250 + 250) * time.Millisecond,
 			wantErrIs: provpkg.ErrUnexpectedStatus,
 		},
 		{
@@ -275,9 +268,9 @@ func TestEmbedder_RetryTiming(t *testing.T) {
 				WithMaxRetries(2),
 				WithRetryBackoff(10*time.Second, time.Second),
 			},
-			responses:  []stubResp{{status: http.StatusInternalServerError, body: "boom"}},
-			wantDelays: []time.Duration{time.Second, time.Second},
-			wantErrIs:  provpkg.ErrUnexpectedStatus,
+			responses: []stubResp{{status: http.StatusInternalServerError, body: "boom"}},
+			wantWait:  2 * time.Second,
+			wantErrIs: provpkg.ErrUnexpectedStatus,
 		},
 		{
 			name: "retry-after overrides base backoff then succeeds",
@@ -289,8 +282,8 @@ func TestEmbedder_RetryTiming(t *testing.T) {
 				{status: http.StatusTooManyRequests, body: "slow down", retryAfter: "2"},
 				{status: http.StatusOK, body: okBody},
 			},
-			wantDelays: []time.Duration{2 * time.Second},
-			wantVec:    []float64{0.5},
+			wantWait: 2 * time.Second,
+			wantVec:  []float64{0.5},
 		},
 		{
 			name: "retry-after survives a failed body read",
@@ -302,8 +295,8 @@ func TestEmbedder_RetryTiming(t *testing.T) {
 				{status: http.StatusServiceUnavailable, retryAfter: "2", readFails: true},
 				{status: http.StatusOK, body: okBody},
 			},
-			wantDelays: []time.Duration{2 * time.Second},
-			wantVec:    []float64{0.5},
+			wantWait: 2 * time.Second,
+			wantVec:  []float64{0.5},
 		},
 		{
 			name:      "success on first attempt never sleeps",
@@ -329,24 +322,22 @@ func TestEmbedder_RetryTiming(t *testing.T) {
 				return resp, nil
 			})
 			opts := append([]ProviderOption{WithHTTPClient(&http.Client{Transport: rt})}, tt.opts...)
-			e := NewEmbedder("http://ollama.test", "m", opts...)
+			synctest.Test(t, func(t *testing.T) {
+				e := NewEmbedder("http://ollama.test", "m", opts...)
+				start := time.Now()
 
-			var delays []time.Duration
-			e.sleep = func(_ context.Context, d time.Duration) error {
-				delays = append(delays, d)
-				return nil
-			}
+				got, err := e.Embed(t.Context(), "x")
 
-			got, err := e.Embed(t.Context(), "x")
-			if !errors.Is(err, tt.wantErrIs) {
-				t.Fatalf("Embed(x) error = %v, want errors.Is %v", err, tt.wantErrIs)
-			}
-			if diff := cmp.Diff(tt.wantVec, got, cmpopts.EquateApprox(0, 1e-9), cmpopts.EquateEmpty()); diff != "" {
-				t.Errorf("Embed(x) vector mismatch (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(tt.wantDelays, delays, cmpopts.EquateEmpty()); diff != "" {
-				t.Errorf("backoff delays mismatch (-want +got):\n%s", diff)
-			}
+				if !errors.Is(err, tt.wantErrIs) {
+					t.Fatalf("Embed(x) error = %v, want errors.Is %v", err, tt.wantErrIs)
+				}
+				if diff := cmp.Diff(tt.wantVec, got, cmpopts.EquateApprox(0, 1e-9), cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("Embed(x) vector mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(tt.wantWait, time.Since(start)); diff != "" {
+					t.Errorf("Embed(x) wait mismatch (-want +got):\n%s", diff)
+				}
+			})
 		})
 	}
 }

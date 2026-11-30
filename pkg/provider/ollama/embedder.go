@@ -60,19 +60,16 @@ type embedResponse struct {
 //
 // An Embedder is safe for concurrent use by multiple goroutines.
 type Embedder struct {
-	host        string
-	model       string
-	client      *http.Client
-	logger      *slog.Logger
-	tracer      Tracer
-	maxRetries  int
-	baseBackoff time.Duration
-	maxBackoff  time.Duration
-	// sleep waits for d or until ctx is cancelled. Injecting it decouples the
-	// retry loop from the wall clock so callers (including tests) can supply a
-	// fake clock.
-	sleep func(ctx context.Context, d time.Duration) error
+	host    string
+	model   string
+	client  *http.Client
+	logger  *slog.Logger
+	tracer  Tracer
+	retrier *embedding.Retrier
 }
+
+// noKey fills the retrier's one-slot key pool, as Ollama needs no API key.
+const noKey = ""
 
 // NewEmbedder returns an Embedder targeting the Ollama server at host using the
 // given embedding model. It accepts the same options as NewProvider; the
@@ -111,15 +108,19 @@ func NewEmbedder(host, model string, opts ...ProviderOption) *Embedder {
 		baseBackoff = cfg.retryMaxBackoff
 	}
 	return &Embedder{
-		host:        host,
-		model:       model,
-		client:      client,
-		logger:      cfg.logger,
-		tracer:      cfg.tracer,
-		maxRetries:  maxRetries,
-		baseBackoff: baseBackoff,
-		maxBackoff:  cfg.retryMaxBackoff,
-		sleep:       sleepCtx,
+		host:   host,
+		model:  model,
+		client: client,
+		logger: cfg.logger,
+		tracer: cfg.tracer,
+		retrier: &embedding.Retrier{
+			Keys:          provpkg.NewKeyPool([]string{noKey}),
+			Classifier:    embedClassifier{},
+			MaxRetries:    maxRetries,
+			BaseBackoff:   baseBackoff,
+			MaxBackoff:    cfg.retryMaxBackoff,
+			QuotaCooldown: embedding.DefaultQuotaCooldown,
+		},
 	}
 }
 
@@ -153,54 +154,33 @@ func (e *Embedder) EmbedBatch(ctx context.Context, inputs []string) ([][]float64
 	return embs, nil
 }
 
-// embed performs the request with bounded retries and validates that the
-// response contains wantN embeddings of a single, consistent dimension.
+// embed sends the request with the shared retrier and checks that the
+// response holds wantN embeddings of one dimension.
 func (e *Embedder) embed(ctx context.Context, input any, wantN int) ([][]float64, error) {
 	// The region starts now and ends when embed returns.
 	region := e.tracer.StartRegion(ctx, embedRegionName)
 	defer region.End()
-
-	var lastErr error
-	backoff := e.baseBackoff
-	for attempt := 0; attempt <= e.maxRetries; attempt++ {
-		if attempt > 0 {
-			if err := e.sleep(ctx, backoff); err != nil {
-				return nil, fmt.Errorf("embed: %w", err)
-			}
-			backoff *= 2
-			if e.maxBackoff > 0 && backoff > e.maxBackoff {
-				backoff = e.maxBackoff
-			}
-		}
-		res := e.doEmbed(ctx, input)
-		if res.err == nil {
-			embs, err := embedding.Check(res.embeddings, wantN)
-			if err != nil {
-				return nil, fmt.Errorf("checking response: %w", err)
-			}
-			return embs, nil
-		}
-		lastErr = res.err
-		if res.tier != provpkg.TierShortTransient && res.tier != provpkg.TierShortRateLimit {
-			return nil, fmt.Errorf("attempt %d: %w", attempt+1, res.err)
-		}
-		if res.retryAfter > backoff {
-			backoff = res.retryAfter
-		}
+	embs, err := e.retrier.Do(ctx, wantN, func(ctx context.Context, _ *provpkg.Lease[string]) ([][]float64, provpkg.CallResult) {
+		return e.doEmbed(ctx, input)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("retrying embed request: %w", err)
 	}
-	return nil, fmt.Errorf("embed: retry budget exhausted after %d attempts: %w", e.maxRetries+1, lastErr)
+	return embs, nil
 }
 
-// embedResult carries one attempt's outcome so embed can decide whether to
-// retry without re-reading the response.
-type embedResult struct {
-	embeddings [][]float64
-	tier       provpkg.ErrorTier
-	retryAfter time.Duration
-	err        error
+// embedClassifier sorts failed embed requests by HTTP status.
+type embedClassifier struct{}
+
+func (embedClassifier) ClassifyError(in provpkg.ClassifyInput, _ provpkg.RetryContext) provpkg.ErrorTier {
+	return classifyTier(in.StatusCode, in.Err)
 }
 
-func (e *Embedder) doEmbed(ctx context.Context, input any) embedResult {
+func (embedClassifier) EnrichError(_ provpkg.ErrorTier, rawErr error, _ []byte) error { return rawErr }
+
+// doEmbed sends one embed request. A failure without a response, or with an
+// unreadable one, is retried like a server error.
+func (e *Embedder) doEmbed(ctx context.Context, input any) ([][]float64, provpkg.CallResult) {
 	res, err := doJSONPost(ctx, jsonPostRequest{
 		client: e.client,
 		logger: e.logger,
@@ -210,37 +190,21 @@ func (e *Embedder) doEmbed(ctx context.Context, input any) embedResult {
 	})
 	if err != nil {
 		if errors.Is(err, errRequestNotSent) {
-			return embedResult{tier: provpkg.TierTerminal, err: err}
+			return nil, provpkg.CallResult{Outcome: provpkg.OutcomeTerminal, Err: err}
 		}
-		return embedResult{tier: provpkg.TierShortTransient, retryAfter: res.retryAfter, err: fmt.Errorf("embed: %w", err)}
+		return nil, provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, RetryAfter: res.retryAfter, Err: fmt.Errorf("embed: %w", err)}
 	}
-
 	if res.statusCode != http.StatusOK {
-		return embedResult{
-			tier:       classifyTier(res.statusCode, nil),
-			retryAfter: res.retryAfter,
-			err:        fmt.Errorf("%w: %d %s", provpkg.ErrUnexpectedStatus, res.statusCode, strings.TrimSpace(string(res.body))),
+		return nil, provpkg.CallResult{
+			Outcome:    provpkg.OutcomeProviderError,
+			StatusCode: res.statusCode,
+			RetryAfter: res.retryAfter,
+			Err:        fmt.Errorf("%w: %d %s", provpkg.ErrUnexpectedStatus, res.statusCode, strings.TrimSpace(string(res.body))),
 		}
 	}
-
 	var er embedResponse
 	if err := json.Unmarshal(res.body, &er); err != nil {
-		return embedResult{tier: provpkg.TierTerminal, err: fmt.Errorf("%w: parsing embed response: %w", provpkg.ErrInvalidResponsePart, err)}
+		return nil, provpkg.CallResult{Outcome: provpkg.OutcomeTerminal, Err: fmt.Errorf("%w: parsing embed response: %w", provpkg.ErrInvalidResponsePart, err)}
 	}
-	return embedResult{embeddings: er.Embeddings}
-}
-
-// sleepCtx waits for d or until ctx is cancelled, whichever comes first.
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return er.Embeddings, provpkg.CallResult{Outcome: provpkg.OutcomeSuccess}
 }
