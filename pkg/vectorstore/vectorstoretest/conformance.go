@@ -54,7 +54,7 @@ func RunStoreConformance(t *testing.T, newStore func(tb testing.TB) Store) {
 
 	t.Run("AddNearestRoundTrip", func(t *testing.T) { testRoundTrip(t, newStore) })
 	t.Run("NearestOrdering", func(t *testing.T) { testNearestOrdering(t, newStore) })
-	t.Run("NearestMatching", func(t *testing.T) { testNearestMatching(t, newStore) })
+	t.Run("NearestWithMetadata", func(t *testing.T) { testNearestWithMetadata(t, newStore) })
 	t.Run("AddValidation", func(t *testing.T) { testAddValidation(t, newStore) })
 	t.Run("AddBatch", func(t *testing.T) { testAddBatch(t, newStore) })
 	t.Run("DimensionPinning", func(t *testing.T) { testDimensionPinning(t, newStore) })
@@ -223,9 +223,9 @@ func testNearestOrdering(t *testing.T, newStore func(tb testing.TB) Store) {
 	}
 }
 
-// testNearestMatching checks that NearestMatching ranks only items whose
-// metadata matches the filter, so limit counts matching items only.
-func testNearestMatching(t *testing.T, newStore func(tb testing.TB) Store) {
+// testNearestWithMetadata checks that Nearest with WithMetadata ranks only
+// items whose metadata matches the filter, so limit counts matching items only.
+func testNearestWithMetadata(t *testing.T, newStore func(tb testing.TB) Store) {
 	t.Parallel()
 
 	const (
@@ -262,12 +262,12 @@ func testNearestMatching(t *testing.T, newStore func(tb testing.TB) Store) {
 			s := newStore(t)
 			mustAdd(t, s, seed...)
 
-			got, err := s.NearestMatching(t.Context(), vectorstore.Vector{1, 0}, tc.limit, tc.filter)
+			got, err := s.Nearest(t.Context(), vectorstore.Vector{1, 0}, tc.limit, vectorstore.WithMetadata(tc.filter))
 			if err != nil {
-				t.Fatalf("NearestMatching(%v) = %v, want nil", tc.filter, err)
+				t.Fatalf("Nearest(WithMetadata(%v)) = %v, want nil", tc.filter, err)
 			}
 			if diff := cmp.Diff(tc.wantIDs, neighborIDs(got)); diff != "" {
-				t.Errorf("NearestMatching(%v, %d) IDs (-want +got):\n%s", tc.filter, tc.limit, diff)
+				t.Errorf("Nearest(WithMetadata(%v), %d) IDs (-want +got):\n%s", tc.filter, tc.limit, diff)
 			}
 		})
 	}

@@ -30,9 +30,9 @@ import (
 //     empty query, ErrInvalidVector for a non-finite or zero-magnitude query,
 //     and ErrDimensionMismatch when the query dimension differs from the pinned
 //     store dimension. It returns ErrInvalidLimit when limit is not positive.
-//   - NearestMatching behaves like Nearest but ranks only items whose metadata
-//     contains every key of filter with the same value, so limit counts only
-//     matching items. A nil or empty filter matches every item.
+//   - Nearest with vectorstore.WithMetadata(filter) ranks only items whose
+//     metadata contains every key of filter with the same value, so limit
+//     counts only matching items. A nil or empty filter matches every item.
 //   - On an empty store a valid Nearest returns no neighbors and a nil error;
 //     it must not report an ErrNotFound-style error.
 //   - Items are defensively copied on input and output, so mutating a caller's
@@ -48,8 +48,6 @@ type Store interface {
 	// AddBatch inserts items as one unit.
 	AddBatch(ctx context.Context, items []vectorstore.Item) error
 	// Nearest returns up to limit neighbors ordered by descending cosine
-	// similarity.
-	Nearest(ctx context.Context, vector vectorstore.Vector, limit int) ([]vectorstore.Neighbor, error)
-	// NearestMatching is like Nearest but ranks only items matching filter.
-	NearestMatching(ctx context.Context, vector vectorstore.Vector, limit int, filter map[string]string) ([]vectorstore.Neighbor, error)
+	// similarity, narrowed by opts.
+	Nearest(ctx context.Context, vector vectorstore.Vector, limit int, opts ...vectorstore.NearestOption) ([]vectorstore.Neighbor, error)
 }

@@ -82,6 +82,36 @@ func (i Item) HasMetadata(filter map[string]string) bool {
 	return true
 }
 
+// NearestOption narrows a Nearest query.
+type NearestOption func(*NearestOptions)
+
+// NearestOptions is the query configuration built from NearestOption values.
+// Store implementations build it with NewNearestOptions.
+type NearestOptions struct {
+	// Metadata keeps only items for which Item.HasMetadata(Metadata) is true.
+	Metadata map[string]string
+}
+
+// WithMetadata limits Nearest to items whose metadata contains every key of
+// filter with the same value, so limit counts matching items only.
+func WithMetadata(filter map[string]string) NearestOption {
+	return func(o *NearestOptions) { o.Metadata = filter }
+}
+
+// NewNearestOptions applies opts in order to a zero NearestOptions.
+func NewNearestOptions(opts ...NearestOption) NearestOptions {
+	var o NearestOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
+
+// Matches reports whether item passes every condition in o.
+func (o NearestOptions) Matches(item Item) bool {
+	return item.HasMetadata(o.Metadata)
+}
+
 // Neighbor is a single nearest-neighbor result. Score is the cosine similarity
 // between the query vector and Item's vector.
 type Neighbor struct {
