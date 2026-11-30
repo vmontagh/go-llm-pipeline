@@ -10,8 +10,13 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/pkg/llmjson"
 )
 
-// maxNesting is encoding/json's limit on nested objects and arrays.
-const maxNesting = 10_000
+const (
+	// maxNesting is encoding/json's limit on nested objects and arrays.
+	maxNesting = 10_000
+	fence      = "```"
+	// rejected starts an object that cannot be repaired.
+	rejected = `{"x":bad,`
+)
 
 func TestObjects(t *testing.T) {
 	t.Parallel()
@@ -31,7 +36,7 @@ func TestObjects(t *testing.T) {
 		{name: "missing_commas", in: `{"a":"x" "b":["y" 2 {}]}`, want: []string{`{"a":"x","b":["y",2,{}]}`}},
 		{name: "comments", in: "{\"a\":1, // one\n/* two */ \"b\":2}", want: []string{`{"a":1,"b":2}`}},
 		{name: "single_quotes", in: `{'a':'say "hi" isn\'t it'}`, want: []string{`{"a":"say \"hi\" isn't it"}`}},
-		{name: "line_comment_ends_at_a_carriage_return", in: "{\"a\":1,// note\r\"b\":2} {\"bad\":x,// }\r\"n\":{}} {\"c\":3}", want: []string{`{"a":1,"b":2}`, `{"c":3}`}},
+		{name: "line_comment_ends_at_a_carriage_return", in: "{\"a\":1,// note\r\"b\":2}", want: []string{`{"a":1,"b":2}`}},
 		{name: "python_literals", in: `{"a":True,"b":False,"c":None}`, want: []string{`{"a":true,"b":false,"c":null}`}},
 		{name: "plus_sign_number", in: `{"a":+5}`, want: []string{`{"a":5}`}},
 		{name: "valid_escapes_are_kept", in: `{"a":"\u00e9\n\"\\"}`, want: []string{`{"a":"\u00e9\n\"\\"}`}},
@@ -47,7 +52,7 @@ func TestObjects(t *testing.T) {
 		{name: "truncated_key_is_dropped", in: `{"a":1,"b`, want: []string{`{"a":1}`}},
 		{name: "member_without_value_is_dropped", in: `{"a":1,"b":`, want: []string{`{"a":1}`}},
 		{name: "truncated_array_element_is_dropped", in: `{"a":[1,tr`, want: []string{`{"a":[1]}`}},
-		{name: "unrepairable_object_is_skipped", in: `{"a": hello} {"b":1}`, want: []string{`{"b":1}`}},
+		{name: "unrepairable_object_hides_the_rest", in: `{"a": hello} {"b":1}`},
 		{name: "unquoted_key_is_rejected", in: `{a:1}`},
 		{name: "invalid_number_is_rejected", in: `{"a":01}`},
 		{name: "unterminated_comment_ends_the_input", in: `{"a":1 /* note`, want: []string{`{"a":1}`}},
@@ -55,16 +60,14 @@ func TestObjects(t *testing.T) {
 		{name: "repairable_object_before_prose_with_backslashes", in: "{\"n\":6,}\nSaved to C:\\temp\\out.json", want: []string{`{"n":6}`}},
 		{name: "deepest_allowed", in: `{"a":` + strings.Repeat("[", maxNesting-1), want: []string{`{"a":` + strings.Repeat("[", maxNesting-1) + strings.Repeat("]", maxNesting-1) + "}"}},
 		{name: "too_deep", in: `{"a":` + strings.Repeat("[", maxNesting)},
-		{name: "rejected_object_hides_its_nested_objects", in: `{"bad":hello,"nested":{"a":1}} {"b":2}`, want: []string{`{"b":2}`}},
-		{name: "rejected_object_with_braces_in_strings", in: `{"bad":hello,"s":"}",'t':'{'} {"b":2}`, want: []string{`{"b":2}`}},
-		{name: "rejected_object_with_apostrophe_in_prose", in: `{"bad": it's {"a":1}} {"b":2}`, want: []string{`{"b":2}`}},
+		{name: "rejected_object_hides_its_nested_objects", in: `{"bad":hello,"nested":{"a":1}}`},
+		{name: "rejected_object_hides_the_rest_of_its_code_block", in: "```json\n{\"bad\":x}\n{\"a\":1}\n  ```\n{\"b\":2}", want: []string{`{"b":2}`}},
 		{name: "rejected_object_ends_at_a_code_fence", in: "```json\n{\"bad\":hello\n```\n{\"b\":2}", want: []string{`{"b":2}`}},
 		{name: "truncated_string_ends_at_its_code_fence", in: "```json\n{\"a\":\"par\n```\nThanks!", want: []string{`{"a":"par"}`}},
 		{name: "code_fence_inside_a_string_is_kept", in: "```json\n{\"a\":\"x ``` y\"}\n```", want: []string{"{\"a\":\"x ``` y\"}"}},
 		{name: "code_fence_inside_a_string_before_a_truncated_one", in: "```json\n{\"a\":\"x ``` y\",\"b\":\"par\n```\nThanks!", want: []string{"{\"a\":\"x ``` y\",\"b\":\"par\"}"}},
 		{name: "truncated_string_before_a_fence_and_another_object", in: "```json\n{\"a\":\"par\n```\n{\"b\":2}", want: []string{`{"a":"par"}`, `{"b":2}`}},
 		{name: "truncated_string_before_an_indented_crlf_fence", in: "```json\r\n{\"a\":\"par\r\n  ```", want: []string{`{"a":"par"}`}},
-		{name: "rejected_object_with_braces_in_comments", in: `{"bad":hello,/* } */"n":{"a":1},// {` + "\n" + `} {"b":2}`, want: []string{`{"b":2}`}},
 		{name: "rejected_object_with_truncated_string_in_a_fence", in: "```json\n{\"bad\":hello,\"s\":\"par\n```\n{\"b\":2}", want: []string{`{"b":2}`}},
 		{name: "truncated_number_before_a_code_fence", in: "```json\n{\"a\":1.\n```", want: []string{`{"a":1}`}},
 		{name: "truncated_literal_before_a_code_fence", in: "```json\n{\"a\":1,\"b\":tr\n```", want: []string{`{"a":1}`}},
@@ -104,6 +107,11 @@ func FuzzObjects(f *testing.F) {
 			}
 		}
 		var want map[string]any
+		if !strings.Contains(in, fence) {
+			if diff := cmp.Diff([]string(nil), llmjson.Objects(rejected+in)); diff != "" {
+				t.Fatalf("Objects(%q) returned data after a rejected object (-want +got):\n%s", rejected+in, diff)
+			}
+		}
 		if json.Unmarshal([]byte(in), &want) != nil || want == nil {
 			return
 		}

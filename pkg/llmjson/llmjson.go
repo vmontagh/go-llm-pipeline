@@ -2,23 +2,75 @@
 // commonly break them: surrounding prose or code fences, trailing or missing
 // commas, comments, single-quoted strings, Python literals, invalid escapes,
 // raw control characters and truncation. Repair never changes the text of a
-// string value, and an object it cannot repair is skipped rather than guessed.
+// string value. When an object cannot be repaired, the rest of its code block,
+// or of the text, is skipped: guessing where the broken object ends could
+// return data from inside it.
 package llmjson
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // maxDepth bounds nesting, counting the outer object, to encoding/json's limit
 // so output stays valid and hostile input cannot exhaust the stack.
 const maxDepth = 10_000
 
+// JSON punctuation and the other single characters the parser looks for.
 const (
-	codeFence   = "```"
-	spaceChars  = " \t\r\n"
-	quoteChars  = `"'`
-	numberChars = "+-0123456789.eE"
-	jsonTrue    = "true"
-	jsonFalse   = "false"
-	jsonNull    = "null"
+	objectOpen     = '{'
+	objectClose    = '}'
+	arrayOpen      = '['
+	arrayClose     = ']'
+	comma          = ','
+	colon          = ':'
+	doubleQuote    = '"'
+	singleQuote    = '\''
+	backslash      = '\\'
+	plus           = '+'
+	minus          = '-'
+	zero           = '0'
+	decimalPoint   = '.'
+	carriageReturn = '\r'
+	lineFeed       = '\n'
+	tab            = '\t'
+	firstPrintable = ' ' // bytes below it are control characters
+)
+
+// Character sets and multi-character tokens.
+const (
+	codeFence         = "```"
+	lineComment       = "//"
+	blockCommentStart = "/*"
+	blockCommentEnd   = "*/"
+	spaceChars        = " \t\r\n"
+	lineBreaks        = "\r\n"
+	indentChars       = " \t"
+	quoteChars        = `"'`
+	digits            = "0123456789"
+	hexDigits         = "0123456789abcdefABCDEF"
+	numberChars       = "+-0123456789.eE"
+	exponentChars     = "eE"
+	signChars         = "+-"
+	simpleEscapes     = `"\/bfnrt` // the letters after a backslash in JSON escapes
+)
+
+// Escape sequences written to the output.
+const (
+	escapedQuote     = `\"`
+	escapedBackslash = `\\`
+	escapeLen        = len(`\n`)
+	unicodeEscapeLen = len(`\u0000`)
+	unicodeEscape    = 'u'
+	controlEscape    = `\u%04x`
+)
+
+const (
+	jsonTrue  = "true"
+	jsonFalse = "false"
+	jsonNull  = "null"
 )
 
 // literals maps the JSON and Python spellings of literals to JSON.
@@ -27,16 +79,20 @@ var literals = map[string]string{
 	"True": jsonTrue, "False": jsonFalse, "None": jsonNull,
 }
 
+// controlEscapes holds the short JSON escapes for control characters.
+var controlEscapes = map[byte]string{lineFeed: `\n`, carriageReturn: `\r`, tab: `\t`}
+
 // Objects returns every top-level JSON object in text, in order, each as
-// valid, compact JSON. Objects nested inside a returned object, or inside an
-// object that could not be repaired, are not returned separately.
+// valid, compact JSON. Objects nested inside a returned object are not
+// returned separately. After an object that cannot be repaired, scanning
+// resumes at the next line that starts with a code fence, if any.
 func Objects(text string) []string {
 	var objs []string
 	inFence := false
-	for i := 0; ; {
-		n := strings.IndexByte(text[i:], '{')
+	for i := 0; i < len(text); {
+		n := strings.IndexByte(text[i:], objectOpen)
 		if n < 0 {
-			return objs
+			break
 		}
 		start := i + n
 		if strings.Count(text[i:start], codeFence)%2 == 1 {
@@ -48,75 +104,29 @@ func Objects(text string) []string {
 			i = p.pos
 			continue
 		}
-		// Objects nested in a rejected one belong to it, so skip all of it.
-		i = max(p.pos, skipSpan(text, start, inFence))
+		i = nextFenceLine(text, start)
 	}
+	return objs
+}
+
+// nextFenceLine returns where the first line after from that starts with a
+// code fence begins, or len(text) if there is none.
+func nextFenceLine(text string, from int) int {
+	for i := from; i < len(text); i++ {
+		if isLineBreak(text[i]) && fenceLine(text[i:]) {
+			return i + 1
+		}
+	}
+	return len(text)
 }
 
 // fenceLine reports whether s, which starts with a line break, continues with
 // a line that starts with a code fence. Only such a fence closes a fenced
 // block, so backticks inside a line of JSON stay part of it.
 func fenceLine(s string) bool {
-	s = strings.TrimPrefix(s, "\r")
-	s = strings.TrimPrefix(s, "\n")
-	return strings.HasPrefix(strings.TrimLeft(s, " \t"), codeFence)
-}
-
-// skipSpan returns the end of the brace-balanced span that starts at start,
-// or where a code fence or the text ends first. Braces inside strings and
-// comments do not count. An apostrophe starts a string only where a key or
-// value can, since prose uses it too.
-func skipSpan(text string, start int, inFence bool) int {
-	depth := 0
-	var prev byte
-	for i := start; i < len(text); i++ {
-		c, rest := text[i], text[i:]
-		switch {
-		case strings.HasPrefix(rest, codeFence):
-			return i
-		case strings.HasPrefix(rest, "//"):
-			i += newlineOrEnd(rest) - 1
-			continue
-		case strings.HasPrefix(rest, "/*"):
-			n := strings.Index(rest[2:], "*/")
-			if n < 0 {
-				return len(text)
-			}
-			i += n + len("/**/") - 1
-			continue
-		case c == '"' || c == '\'' && strings.IndexByte("{[,:", prev) >= 0:
-			i = stringEnd(text, i, inFence)
-		case c == '{' || c == '[':
-			depth++
-		case c == '}' || c == ']':
-			depth--
-			if depth == 0 {
-				return i + 1
-			}
-		}
-		if strings.IndexByte(spaceChars, c) < 0 {
-			prev = c
-		}
-	}
-	return len(text)
-}
-
-// stringEnd returns the index of the quote that closes the string starting
-// at i, or where the string is cut off: before a closing code fence in a
-// fenced block, or at the last index of text.
-func stringEnd(text string, i int, inFence bool) int {
-	quote := text[i]
-	for i++; i < len(text); i++ {
-		switch c := text[i]; {
-		case c == '\\':
-			i++
-		case c == quote:
-			return i
-		case inFence && (c == '\r' || c == '\n') && fenceLine(text[i:]):
-			return i
-		}
-	}
-	return len(text) - 1
+	s = strings.TrimPrefix(s, string(carriageReturn))
+	s = strings.TrimPrefix(s, string(lineFeed))
+	return strings.HasPrefix(strings.TrimLeft(s, indentChars), codeFence)
 }
 
 type result int
@@ -138,6 +148,16 @@ type parser struct {
 
 func (p *parser) eof() bool { return p.pos >= p.end }
 
+func (p *parser) peek() byte { return p.in[p.pos] }
+
+func (p *parser) rest() string { return p.in[p.pos:p.end] }
+
+// emit copies the next n input bytes to the output.
+func (p *parser) emit(n int) {
+	p.out = append(p.out, p.in[p.pos:p.pos+n]...)
+	p.pos += n
+}
+
 // atEnd reports whether only whitespace, comments or a code fence remain, so
 // an unfinished token there was cut off rather than malformed.
 func (p *parser) atEnd() bool {
@@ -148,25 +168,19 @@ func (p *parser) atEnd() bool {
 	return end
 }
 
-func (p *parser) peek() byte { return p.in[p.pos] }
-
 // skipSpace skips whitespace and comments. A code fence marks the end of the
 // input, so an object truncated inside a fence is closed there.
 func (p *parser) skipSpace() {
 	for !p.eof() {
-		rest := p.in[p.pos:p.end]
+		rest := p.rest()
 		switch {
 		case strings.HasPrefix(rest, codeFence):
 			p.end = p.pos
-		case strings.HasPrefix(rest, "//"):
-			p.pos += newlineOrEnd(rest)
-		case strings.HasPrefix(rest, "/*"):
-			if n := strings.Index(rest[2:], "*/"); n >= 0 {
-				p.pos += n + len("/**/")
-			} else {
-				p.pos = p.end
-			}
-		case strings.IndexByte(spaceChars, rest[0]) >= 0:
+		case strings.HasPrefix(rest, lineComment):
+			p.pos += lineEnd(rest)
+		case strings.HasPrefix(rest, blockCommentStart):
+			p.skipBlockComment()
+		case oneOf(rest[0], spaceChars):
 			p.pos++
 		default:
 			return
@@ -174,19 +188,41 @@ func (p *parser) skipSpace() {
 	}
 }
 
-func newlineOrEnd(s string) int {
-	if n := strings.IndexAny(s, "\r\n"); n >= 0 {
+func (p *parser) skipBlockComment() {
+	body := p.rest()[len(blockCommentStart):]
+	n := strings.Index(body, blockCommentEnd)
+	if n < 0 {
+		p.pos = p.end
+		return
+	}
+	p.pos += len(blockCommentStart) + n + len(blockCommentEnd)
+}
+
+// lineEnd returns the index of the first line break in s, or len(s).
+func lineEnd(s string) int {
+	if n := strings.IndexAny(s, lineBreaks); n >= 0 {
 		return n
 	}
 	return len(s)
 }
 
 func (p *parser) object(depth int) result {
+	return p.container(depth, objectClose, arrayClose, p.member)
+}
+
+func (p *parser) array(depth int) result {
+	return p.container(depth, arrayClose, objectClose, p.value)
+}
+
+// container parses an object or array whose opening character is at p.pos,
+// using elem for each member or element. A mismatched closer most likely means
+// this container's closer is missing, so it closes the container without
+// being consumed.
+func (p *parser) container(depth int, closer, mismatched byte, elem func(depth int) result) result {
 	if depth > maxDepth {
 		return bad
 	}
-	p.pos++
-	p.out = append(p.out, '{')
+	p.emit(1)
 	first := true
 	for {
 		p.skipSpace()
@@ -194,23 +230,22 @@ func (p *parser) object(depth int) result {
 			break
 		}
 		switch p.peek() {
-		case '}':
+		case closer:
 			p.pos++
-			p.out = append(p.out, '}')
+			p.out = append(p.out, closer)
 			return ok
-		case ']':
-			// A mismatched closer most likely means this '}' is missing.
-			p.out = append(p.out, '}')
+		case mismatched:
+			p.out = append(p.out, closer)
 			return ok
-		case ',':
+		case comma:
 			p.pos++
 			continue
 		}
 		mark := len(p.out)
 		if !first {
-			p.out = append(p.out, ',')
+			p.out = append(p.out, comma)
 		}
-		switch p.member(depth) {
+		switch elem(depth) {
 		case incomplete:
 			p.out = p.out[:mark]
 		case bad:
@@ -218,12 +253,12 @@ func (p *parser) object(depth int) result {
 		}
 		first = false
 	}
-	p.out = append(p.out, '}')
+	p.out = append(p.out, closer)
 	return ok
 }
 
 func (p *parser) member(depth int) result {
-	if !isQuote(p.peek()) {
+	if !oneOf(p.peek(), quoteChars) {
 		return bad
 	}
 	if !p.str() {
@@ -233,11 +268,10 @@ func (p *parser) member(depth int) result {
 	if p.eof() {
 		return incomplete
 	}
-	if p.peek() != ':' {
+	if p.peek() != colon {
 		return bad
 	}
-	p.pos++
-	p.out = append(p.out, ':')
+	p.emit(1)
 	p.skipSpace()
 	if p.eof() {
 		return incomplete
@@ -245,56 +279,16 @@ func (p *parser) member(depth int) result {
 	return p.value(depth)
 }
 
-func (p *parser) array(depth int) result {
-	if depth > maxDepth {
-		return bad
-	}
-	p.pos++
-	p.out = append(p.out, '[')
-	first := true
-	for {
-		p.skipSpace()
-		if p.eof() {
-			break
-		}
-		switch p.peek() {
-		case ']':
-			p.pos++
-			p.out = append(p.out, ']')
-			return ok
-		case '}':
-			p.out = append(p.out, ']')
-			return ok
-		case ',':
-			p.pos++
-			continue
-		}
-		mark := len(p.out)
-		if !first {
-			p.out = append(p.out, ',')
-		}
-		switch p.value(depth) {
-		case incomplete:
-			p.out = p.out[:mark]
-		case bad:
-			return bad
-		}
-		first = false
-	}
-	p.out = append(p.out, ']')
-	return ok
-}
-
 func (p *parser) value(depth int) result {
 	switch c := p.peek(); {
-	case c == '{':
+	case c == objectOpen:
 		return p.object(depth + 1)
-	case c == '[':
+	case c == arrayOpen:
 		return p.array(depth + 1)
-	case isQuote(c):
+	case oneOf(c, quoteChars):
 		p.str()
 		return ok
-	case strings.IndexByte(numberChars, c) >= 0:
+	case oneOf(c, numberChars):
 		return p.number()
 	default:
 		return p.literal()
@@ -308,32 +302,31 @@ func (p *parser) value(depth int) result {
 func (p *parser) str() bool {
 	quote := p.peek()
 	p.pos++
-	p.out = append(p.out, '"')
+	p.out = append(p.out, doubleQuote)
 	for !p.eof() {
 		c := p.peek()
 		switch {
 		case c == quote:
 			p.pos++
-			p.out = append(p.out, '"')
+			p.out = append(p.out, doubleQuote)
 			return true
-		case c == '\\':
+		case c == backslash:
 			if !p.escape(quote) {
 				p.pos = p.end
 			}
-		case p.inFence && (c == '\r' || c == '\n') && fenceLine(p.in[p.pos:p.end]):
+		case p.inFence && isLineBreak(c) && fenceLine(p.rest()):
 			p.end = p.pos
-		case c == '"':
+		case c == doubleQuote:
 			p.pos++
-			p.out = append(p.out, `\"`...)
-		case c < ' ':
+			p.out = append(p.out, escapedQuote...)
+		case c < firstPrintable:
 			p.pos++
 			p.out = appendControl(p.out, c)
 		default:
-			p.pos++
-			p.out = append(p.out, c)
+			p.emit(1)
 		}
 	}
-	p.out = append(p.out, '"')
+	p.out = append(p.out, doubleQuote)
 	return false
 }
 
@@ -341,43 +334,43 @@ func (p *parser) str() bool {
 // invalid escape keeps its backslash as text. It reports false when the input
 // ends mid-escape.
 func (p *parser) escape(quote byte) bool {
-	rest := p.in[p.pos:p.end]
-	if len(rest) < len(`\x`) {
+	rest := p.rest()
+	if len(rest) < escapeLen {
 		return false
 	}
 	switch e := rest[1]; {
-	case strings.IndexByte(`"\/bfnrt`, e) >= 0:
-		p.out = append(p.out, rest[:2]...)
-		p.pos += 2
-	case e == '\'' && quote == '\'':
-		p.out = append(p.out, '\'')
-		p.pos += 2
-	case e == 'u':
-		const unicodeEscapeLen = len(`\u0000`)
-		hex := rest[2:min(len(rest), unicodeEscapeLen)]
-		switch {
-		case !isHex(hex):
-			p.out = append(p.out, `\\`...)
-			p.pos++
-		case len(rest) < unicodeEscapeLen:
-			return false
-		default:
-			p.out = append(p.out, rest[:unicodeEscapeLen]...)
-			p.pos += unicodeEscapeLen
-		}
+	case oneOf(e, simpleEscapes):
+		p.emit(escapeLen)
+	case e == singleQuote && quote == singleQuote:
+		p.pos += escapeLen
+		p.out = append(p.out, singleQuote)
+	case e == unicodeEscape && !isHex(rest[escapeLen:min(len(rest), unicodeEscapeLen)]):
+		p.keepBackslash()
+	case e == unicodeEscape && len(rest) < unicodeEscapeLen:
+		return false
+	case e == unicodeEscape:
+		p.emit(unicodeEscapeLen)
 	default:
-		p.out = append(p.out, `\\`...)
-		p.pos++
+		p.keepBackslash()
 	}
 	return true
 }
 
+// keepBackslash writes the backslash of an invalid escape as text.
+func (p *parser) keepBackslash() {
+	p.pos++
+	p.out = append(p.out, escapedBackslash...)
+}
+
 func (p *parser) number() result {
 	start := p.pos
-	for !p.eof() && strings.IndexByte(numberChars, p.peek()) >= 0 {
+	for !p.eof() && oneOf(p.peek(), numberChars) {
 		p.pos++
 	}
-	num := strings.TrimPrefix(p.in[start:p.pos], "+")
+	num := p.in[start:p.pos]
+	if num[0] == plus {
+		num = num[1:]
+	}
 	n := numberPrefix(num)
 	// A number cut off by the end of the input keeps its longest valid prefix.
 	if (n == 0 || n < len(num)) && !p.atEnd() {
@@ -411,57 +404,38 @@ func (p *parser) literal() result {
 }
 
 func appendControl(out []byte, c byte) []byte {
-	switch c {
-	case '\n':
-		return append(out, `\n`...)
-	case '\r':
-		return append(out, `\r`...)
-	case '\t':
-		return append(out, `\t`...)
+	if esc, found := controlEscapes[c]; found {
+		return append(out, esc...)
 	}
-	const hexDigits = "0123456789abcdef"
-	return append(out, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
-}
-
-func isQuote(c byte) bool { return strings.IndexByte(quoteChars, c) >= 0 }
-
-func isLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
-
-func isHex(s string) bool {
-	for i := range len(s) {
-		if !strings.ContainsRune("0123456789abcdefABCDEF", rune(s[i])) {
-			return false
-		}
-	}
-	return true
+	return fmt.Appendf(out, controlEscape, c)
 }
 
 // numberPrefix returns the length of the longest prefix of s that is a JSON
 // number, or 0 if there is none.
 func numberPrefix(s string) int {
 	i := 0
-	if i < len(s) && s[i] == '-' {
+	if i < len(s) && s[i] == minus {
 		i++
 	}
 	switch {
-	case i < len(s) && s[i] == '0':
+	case i < len(s) && s[i] == zero: // JSON forbids leading zeros
 		i++
-	case i < len(s) && '1' <= s[i] && s[i] <= '9':
+	case i < len(s) && isDigit(s[i]):
 		i = digitsEnd(s, i)
 	default:
 		return 0
 	}
 	valid := i
-	if i < len(s) && s[i] == '.' {
-		if j := digitsEnd(s, i+1); j > i+1 {
-			valid, i = j, j
-		} else {
+	if i < len(s) && s[i] == decimalPoint {
+		j := digitsEnd(s, i+1)
+		if j == i+1 {
 			return valid
 		}
+		valid, i = j, j
 	}
-	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+	if i < len(s) && oneOf(s[i], exponentChars) {
 		j := i + 1
-		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+		if j < len(s) && oneOf(s[j], signChars) {
 			j++
 		}
 		if k := digitsEnd(s, j); k > j {
@@ -472,8 +446,25 @@ func numberPrefix(s string) int {
 }
 
 func digitsEnd(s string, i int) int {
-	for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+	for i < len(s) && isDigit(s[i]) {
 		i++
 	}
 	return i
+}
+
+func oneOf(c byte, set string) bool { return strings.IndexByte(set, c) >= 0 }
+
+func isDigit(c byte) bool { return oneOf(c, digits) }
+
+func isLineBreak(c byte) bool { return oneOf(c, lineBreaks) }
+
+func isLetter(c byte) bool { return c < utf8.RuneSelf && unicode.IsLetter(rune(c)) }
+
+func isHex(s string) bool {
+	for i := range len(s) {
+		if !oneOf(s[i], hexDigits) {
+			return false
+		}
+	}
+	return true
 }
