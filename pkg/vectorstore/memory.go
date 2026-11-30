@@ -1,6 +1,7 @@
 package vectorstore
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sort"
@@ -66,28 +67,47 @@ func (s *MemoryStore) Len() int {
 // Add inserts item, replacing any existing item with the same ID. The stored
 // item is a deep copy, so mutating item after Add does not affect the store.
 func (s *MemoryStore) Add(ctx context.Context, item Item) error {
+	return s.AddBatch(ctx, []Item{item})
+}
+
+// AddBatch inserts items as one unit: it validates every item before storing
+// any, so on error the store is unchanged. A later item replaces an earlier one
+// with the same ID. Stored items are deep copies.
+func (s *MemoryStore) AddBatch(ctx context.Context, items []Item) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("vectorstore: add cancelled: %w", err)
+		return fmt.Errorf("adding items: %w", err)
 	}
-	if item.ID == "" {
-		return fmt.Errorf("adding item: %w", ErrEmptyID)
+	if len(items) == 0 {
+		return nil
 	}
-	normalized, err := Normalize(item.Vector)
-	if err != nil {
-		return fmt.Errorf("adding item %q: %w", item.ID, err)
+	entries := make([]entry, len(items))
+	for i, item := range items {
+		if item.ID == "" {
+			return fmt.Errorf("adding item %d: %w", i, ErrEmptyID)
+		}
+		normalized, err := Normalize(item.Vector)
+		if err != nil {
+			return fmt.Errorf("adding item %q: %w", item.ID, err)
+		}
+		entries[i] = entry{item: copyItem(item), normalized: normalized}
 	}
+	dim := len(items[0].Vector)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("vectorstore: add cancelled: %w", err)
+		return fmt.Errorf("adding items: %w", err)
 	}
-	if s.dim == 0 {
-		s.dim = len(item.Vector)
-	} else if len(item.Vector) != s.dim {
-		return fmt.Errorf("adding item %q: %w: got %d, want %d", item.ID, ErrDimensionMismatch, len(item.Vector), s.dim)
+	want := cmp.Or(s.dim, dim)
+	for _, item := range items {
+		if len(item.Vector) != want {
+			return fmt.Errorf("adding item %q: %w: got %d, want %d", item.ID, ErrDimensionMismatch, len(item.Vector), want)
+		}
 	}
-	s.items[item.ID] = entry{item: copyItem(item), normalized: normalized}
+	s.dim = want
+	for _, e := range entries {
+		s.items[e.item.ID] = e
+	}
 	return nil
 }
 

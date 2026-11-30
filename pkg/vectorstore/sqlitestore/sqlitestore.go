@@ -157,8 +157,10 @@ func WithBusyTimeout(d time.Duration) Option {
 }
 
 // Store is a persistent, SQLite-backed vector store. It holds every
-// vector in a SQLite table and scans all rows on each query. The zero value is
-// not usable; construct one with [Open].
+// vector in a SQLite table and scans all rows on each query. It is safe for
+// concurrent use: each write runs in its own transaction, and writers take the
+// database write lock in turn. The zero value is not usable; construct one with
+// [Open].
 type Store struct {
 	db     *sql.DB
 	dbFile string // resolved main database file; "" for an in-memory database
@@ -643,57 +645,106 @@ func (s *Store) Close() error {
 
 // Add inserts item, replacing any existing item with the same ID. The original
 // caller vector and metadata are persisted verbatim; the vector is validated and
-// normalized only to reject invalid input and to fix the store dimension. The
-// upsert runs in a transaction so the dimension record and the row commit
-// together. Add returns an error if the item was persisted but its on-disk WAL
-// sidecars could not be secured.
+// normalized only to reject invalid input and to fix the store dimension. Add
+// returns an error if the item was persisted but its on-disk WAL sidecars could
+// not be secured.
 //
 // Storing the raw vector (normalizing only for validation and dimension, and
 // again at query time for scoring) is required by the conformance round-trip
 // contract and matches [vectorstore.MemoryStore]; it supersedes issue #36's
 // original "persist normalized vectors" wording.
-func (s *Store) Add(ctx context.Context, item vectorstore.Item) (err error) {
+func (s *Store) Add(ctx context.Context, item vectorstore.Item) error {
+	return s.AddBatch(ctx, []vectorstore.Item{item})
+}
+
+// AddBatch inserts items in one transaction, so either every item is stored or
+// none is. It validates every item first, as [Store.Add] does. A later item
+// replaces an earlier one with the same ID. Like Add, it returns an error if
+// the batch was committed but its on-disk WAL sidecars could not be secured.
+func (s *Store) AddBatch(ctx context.Context, items []vectorstore.Item) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("adding item: %w", err)
+		return fmt.Errorf("adding items: %w", err)
 	}
-	if item.ID == "" {
-		return fmt.Errorf("adding item: %w", vectorstore.ErrEmptyID)
+	if len(items) == 0 {
+		return nil
 	}
-	// Normalize validates the vector (empty, non-finite, zero magnitude) using
-	// the same rules as MemoryStore; the normalized result is discarded because
-	// scoring happens at query time over the stored original vector.
-	if _, err := vectorstore.Normalize(item.Vector); err != nil {
-		return fmt.Errorf("adding item %q: %w", item.ID, err)
+	dim, err := validateBatch(items)
+	if err != nil {
+		return err
 	}
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := enforceDimension(ctx, tx, dim); err != nil {
+			return err
+		}
+		return upsertItems(ctx, tx, items)
+	})
+	if err != nil {
+		return fmt.Errorf("adding items: %w", err)
+	}
+	if err := s.ensureWALSiblingsSecured(); err != nil {
+		return fmt.Errorf("adding items: %w", err)
+	}
+	return nil
+}
 
-	blob := encodeVector(item.Vector)
-	metadata := encodeMetadata(item.Metadata)
+// validateBatch checks every item with the same rules as MemoryStore and
+// returns the batch's shared vector dimension. items must not be empty.
+func validateBatch(items []vectorstore.Item) (int, error) {
+	dim := len(items[0].Vector)
+	for i, item := range items {
+		if item.ID == "" {
+			return 0, fmt.Errorf("adding item %d: %w", i, vectorstore.ErrEmptyID)
+		}
+		// Normalize only validates here; scoring happens at query time.
+		if _, err := vectorstore.Normalize(item.Vector); err != nil {
+			return 0, fmt.Errorf("adding item %q: %w", item.ID, err)
+		}
+		if len(item.Vector) != dim {
+			return 0, fmt.Errorf("adding item %q: %w: got %d, want %d", item.ID, vectorstore.ErrDimensionMismatch, len(item.Vector), dim)
+		}
+	}
+	return dim, nil
+}
 
+// withTx runs fn in a write transaction and commits it if fn succeeds.
+func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) (err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("adding item %q: %w", item.ID, err)
+		return fmt.Errorf("beginning tx: %w", err)
 	}
 	// Rollback is a no-op once Commit succeeds (it reports sql.ErrTxDone, which
 	// is ignored); a genuine rollback failure is joined so it is not swallowed.
 	defer func() {
 		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			err = errors.Join(err, fmt.Errorf("rolling back add tx: %w", rbErr))
+			err = errors.Join(err, fmt.Errorf("rolling back tx: %w", rbErr))
 		}
 	}()
-
-	if err := enforceDimension(ctx, tx, len(item.Vector)); err != nil {
-		return fmt.Errorf("adding item %q: %w", item.ID, err)
-	}
-	const upsert = `INSERT INTO items (id, vector, metadata) VALUES (?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET vector = excluded.vector, metadata = excluded.metadata`
-	if _, err := tx.ExecContext(ctx, upsert, item.ID, blob, metadata); err != nil {
-		return fmt.Errorf("adding item %q: %w", item.ID, err)
+	if err := fn(tx); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("adding item %q: %w", item.ID, err)
+		return fmt.Errorf("committing tx: %w", err)
 	}
-	if err := s.ensureWALSiblingsSecured(); err != nil {
-		return fmt.Errorf("adding item %q: %w", item.ID, err)
+	return nil
+}
+
+// upsertItems writes items in tx, replacing rows with the same ID.
+func upsertItems(ctx context.Context, tx *sql.Tx, items []vectorstore.Item) (err error) {
+	const upsert = `INSERT INTO items (id, vector, metadata) VALUES (?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET vector = excluded.vector, metadata = excluded.metadata`
+	stmt, err := tx.PrepareContext(ctx, upsert)
+	if err != nil {
+		return fmt.Errorf("preparing upsert: %w", err)
+	}
+	defer func() {
+		if cErr := stmt.Close(); cErr != nil {
+			err = errors.Join(err, fmt.Errorf("closing upsert statement: %w", cErr))
+		}
+	}()
+	for _, item := range items {
+		if _, err := stmt.ExecContext(ctx, item.ID, encodeVector(item.Vector), encodeMetadata(item.Metadata)); err != nil {
+			return fmt.Errorf("upserting item %q: %w", item.ID, err)
+		}
 	}
 	return nil
 }
