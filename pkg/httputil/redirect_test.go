@@ -25,7 +25,9 @@ const (
 // routes maps request paths to handlers for serve.
 type routes map[string]http.Handler
 
-// serve starts a test server for r and closes it when the test ends.
+// serve starts a test server for r and closes it when the test ends. Closing
+// also closes every idle connection in http.DefaultTransport, the pool shared
+// by all clients without their own Transport, even those to other servers.
 func serve(t *testing.T, r routes) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -143,8 +145,8 @@ func TestSameOriginClientRefusesCrossOrigin(t *testing.T) {
 	}
 }
 
-// Not parallel: it uses http.DefaultTransport, whose pooled connections any
-// concurrent srv.Close drops mid-request.
+// Not parallel: its clients reuse http.DefaultTransport's idle connections
+// between redirect hops, and another test's serve cleanup would close them.
 func TestSameOriginClientRechecksAfterCallerCheckRedirect(t *testing.T) {
 	tests := []struct {
 		name string
@@ -187,8 +189,8 @@ func TestSameOriginClientRechecksAfterCallerCheckRedirect(t *testing.T) {
 	}
 }
 
-// Not parallel: it uses http.DefaultTransport, whose pooled connections any
-// concurrent srv.Close drops mid-request.
+// Not parallel: its clients reuse http.DefaultTransport's idle connections
+// between redirect hops, and another test's serve cleanup would close them.
 func TestSameOriginClientFollowsSameOrigin(t *testing.T) {
 	const okBody = "ok"
 	accept := func(*http.Request, []*http.Request) error { return nil }
@@ -225,8 +227,8 @@ func TestSameOriginClientFollowsSameOrigin(t *testing.T) {
 	}
 }
 
-// Not parallel: it uses http.DefaultTransport, whose pooled connections any
-// concurrent srv.Close drops mid-request.
+// Not parallel: its clients reuse http.DefaultTransport's idle connections
+// between redirect hops, and another test's serve cleanup would close them.
 func TestSameOriginClientStopsRedirectLoop(t *testing.T) {
 	tests := []struct {
 		name   string
