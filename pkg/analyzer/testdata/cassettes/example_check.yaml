@@ -63,7 +63,7 @@ interactions:
         proto: HTTP/1.1
         proto_major: 1
         proto_minor: 1
-        content_length: 994
+        content_length: 982
         transfer_encoding: []
         trailer: {}
         host: localhost:11434
@@ -72,7 +72,7 @@ interactions:
         body: |-
             {
               "model": "qwen3",
-              "prompt": "List the posting rules in this group description, quoting the text of each rule:\nPhotos must be taken within the last 30 days. No watermarks or borders.\n\nRespond with ONLY a single JSON object conforming to this JSON Schema:\n{\"additionalProperties\":false,\"properties\":{\"rules\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"quote\":{\"type\":\"string\"},\"rule\":{\"type\":\"string\"}},\"required\":[\"rule\",\"quote\"],\"type\":\"object\"},\"type\":\"array\"}},\"required\":[\"rules\"],\"type\":\"object\"}\n\nYour previous response was invalid and must be corrected.\nThese quotes do not appear in the source text. Copy each quote exactly from the source, or drop the item:\n- \"Photos must be from the last 30 days.\"\nReturn only the corrected JSON object, with no surrounding text.",
+              "prompt": "List the posting rules in this group description, quoting the text of each rule:\nPhotos must be taken within the last 30 days. No watermarks or borders.\n\nRespond with ONLY a single JSON object conforming to this JSON Schema:\n{\"additionalProperties\":false,\"properties\":{\"rules\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"quote\":{\"type\":\"string\"},\"rule\":{\"type\":\"string\"}},\"required\":[\"rule\",\"quote\"],\"type\":\"object\"},\"type\":\"array\"}},\"required\":[\"rules\"],\"type\":\"object\"}\n\nYour previous response was invalid and must be corrected.\nFix the following problems:\n- analyzer: ungrounded quote: \"Photos must be from the last 30 days.\" is not in the source, copy it exactly\nReturn only the corrected JSON object, with no surrounding text.",
               "images": null,
               "stream": false,
               "format": "json",

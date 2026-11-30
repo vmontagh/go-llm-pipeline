@@ -29,11 +29,11 @@ var (
 	ErrMaxAttemptsExceeded = errors.New("analyzer: extraction exceeded max attempts")
 	// ErrNilAnalyzer is returned when Extract is called with a nil TextAnalyzer.
 	ErrNilAnalyzer = errors.New("analyzer: nil TextAnalyzer passed to Extract")
-	// ErrUngrounded is returned (and fed back to the model) when a result
-	// quotes text that does not appear in the source; see WithGrounding.
-	ErrUngrounded = errors.New("analyzer: quote not found in source")
-	// ErrOptionType is returned before any provider call when a typed option
-	// such as WithGrounding was built for a type other than Extract's T.
+	// ErrUngrounded is returned by CheckQuotes for a quote that does not
+	// appear in the source or is too short to locate.
+	ErrUngrounded = errors.New("analyzer: ungrounded quote")
+	// ErrOptionType is returned before any provider call when a WithCheck was
+	// built for a type other than Extract's T.
 	ErrOptionType = errors.New("analyzer: option type does not match Extract type")
 )
 
@@ -75,9 +75,8 @@ type FeedbackInput struct {
 	ParseError error
 	// Fields lists the field-level violations when schema validation failed.
 	Fields []*FieldError
-	// Ungrounded lists the quotes missing from the source when a WithGrounding
-	// check failed.
-	Ungrounded []string
+	// CheckError is set when a WithCheck rejected the previous result.
+	CheckError error
 }
 
 type extractConfig struct {
@@ -86,7 +85,8 @@ type extractConfig struct {
 	schemaSet   bool
 	strict      bool
 	formatter   func(FeedbackInput) string
-	grounding   *grounding
+	// checks holds each WithCheck function; resultCheck verifies their types.
+	checks []any
 }
 
 // ExtractOption configures Extract.
@@ -142,7 +142,8 @@ func WithFeedbackFormatter(fn func(FeedbackInput) string) ExtractOption {
 // and retries, bounded by WithMaxAttempts. It returns the decoded T on success,
 // or the zero T wrapped with ErrMaxAttemptsExceeded once the budget is spent.
 // The final error also wraps the last underlying cause (ErrJSONMalformed,
-// ErrSchemaValidation, or ErrDecode) for errors.Is matching.
+// ErrSchemaValidation, ErrDecode, or a WithCheck error) for errors.Is
+// matching.
 //
 // Extract populates an object root only. A WithSchema override whose root is not
 // an object (a non-object type, an object-excluding union, or a typeless schema
@@ -193,9 +194,9 @@ func Extract[T any](ctx context.Context, a TextAnalyzer, req ExtractRequest, opt
 	if err != nil {
 		return zero, fmt.Errorf("marshaling schema: %w", err)
 	}
-	check, err := groundingCheck[T](cfg.grounding)
+	check, err := resultCheck[T](cfg.checks)
 	if err != nil {
-		return zero, fmt.Errorf("configuring grounding: %w", err)
+		return zero, fmt.Errorf("configuring checks: %w", err)
 	}
 
 	var (
@@ -215,7 +216,8 @@ func Extract[T any](ctx context.Context, a TextAnalyzer, req ExtractRequest, opt
 
 		value, feedback, err := decodeAndValidate[T](schema, raw, cfg.strict)
 		if err == nil {
-			feedback, err = check(value, schema, raw)
+			err = check(value)
+			feedback = FeedbackInput{Schema: schema, Raw: raw, CheckError: err}
 		}
 		if err == nil {
 			return value, nil
@@ -349,10 +351,11 @@ func defaultFeedback(in FeedbackInput) string { //nolint:gocritic // WithFeedbac
 			b.WriteString(fe.Error())
 		}
 	}
-	if len(in.Ungrounded) > 0 {
-		b.WriteString("\nThese quotes do not appear in the source text. Copy each quote exactly from the source, or drop the item:")
-		for _, q := range in.Ungrounded {
-			fmt.Fprintf(&b, "\n- %q", q)
+	if in.CheckError != nil {
+		b.WriteString("\nFix the following problems:")
+		for line := range strings.SplitSeq(in.CheckError.Error(), "\n") {
+			b.WriteString("\n- ")
+			b.WriteString(line)
 		}
 	}
 	b.WriteString("\nReturn only the corrected JSON object, with no surrounding text.")

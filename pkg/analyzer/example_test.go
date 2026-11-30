@@ -104,11 +104,11 @@ func ExampleExtract() {
 	// Ada Lovelace 1815
 }
 
-// ExampleWithGrounding extracts rules that must quote the source text. The
-// first reply paraphrases a rule, so Extract asks again and the model copies
-// the quote exactly.
-func ExampleWithGrounding() {
-	rec, err := llmvcr.New("testdata/cassettes/example_grounding", llmvcr.ModeReplayOnly)
+// ExampleWithCheck extracts rules that must quote the source text. The first
+// reply paraphrases a rule, so CheckQuotes rejects it, Extract asks again and
+// the model copies the quote exactly.
+func ExampleWithCheck() {
+	rec, err := llmvcr.New("testdata/cassettes/example_check", llmvcr.ModeReplayOnly)
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -138,7 +138,7 @@ func ExampleWithGrounding() {
 	got, err := analyzer.Extract[policy](context.Background(), a, analyzer.ExtractRequest{
 		Prompt: "List the posting rules in this group description, quoting the text of each rule:\n" + groupRules,
 		JobID:  "job-1",
-	}, analyzer.WithGrounding(groupRules, quotes))
+	}, analyzer.WithCheck(func(p policy) error { return analyzer.CheckQuotes(groupRules, quotes(p)) }))
 	if err != nil {
 		fmt.Println(err)
 		return

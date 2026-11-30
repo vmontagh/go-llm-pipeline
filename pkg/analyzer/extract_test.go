@@ -12,6 +12,9 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/pkg/analyzer"
 )
 
+// errRejected is returned by a WithCheck that rejects every result.
+var errRejected = errors.New("rejected")
+
 // TestExtractSchemaMarshalFailure covers F6: an unmarshalable WithSchema makes
 // Extract fail fast, before any provider call.
 func TestExtractSchemaMarshalFailure(t *testing.T) {
@@ -303,7 +306,9 @@ func TestExtract(t *testing.T) {
 	t.Parallel()
 
 	const source = "Invoice A-1 for consulting\n  services"
-	tagsGrounded := analyzer.WithGrounding(source, func(v invoice) []string { return v.Tags })
+	tagsGrounded := analyzer.WithCheck(func(v invoice) error { return analyzer.CheckQuotes(source, v.Tags) })
+	passes := analyzer.WithCheck(func(invoice) error { return nil })
+	rejects := analyzer.WithCheck(func(invoice) error { return errRejected })
 
 	tests := []struct {
 		name          string
@@ -397,8 +402,8 @@ func TestExtract(t *testing.T) {
 			opts:      []analyzer.ExtractOption{tagsGrounded},
 			want:      invoice{Number: "A-1", Total: 1, Tags: []string{"consulting"}},
 			wantCalls: 2,
-			wantPromptHas: `do not appear in the source text. Copy each quote exactly from the source, or drop the item:
-- "consulting work"`,
+			wantPromptHas: `Fix the following problems:
+- analyzer: ungrounded quote: "consulting work" is not in the source, copy it exactly`,
 		},
 		{
 			name:      "persistent_ungrounded_quote",
@@ -408,8 +413,15 @@ func TestExtract(t *testing.T) {
 			wantCalls: 2,
 		},
 		{
-			name:     "grounding_for_another_type",
-			opts:     []analyzer.ExtractOption{analyzer.WithGrounding(source, func(string) []string { return nil })},
+			name:      "every_check_runs",
+			responses: []string{`{"number":"A-1","total":1}`},
+			opts:      []analyzer.ExtractOption{passes, rejects, analyzer.WithMaxAttempts(1)},
+			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, errRejected},
+			wantCalls: 1,
+		},
+		{
+			name:     "check_for_another_type",
+			opts:     []analyzer.ExtractOption{analyzer.WithCheck(func(string) error { return nil })},
 			wantErrs: []error{analyzer.ErrOptionType},
 		},
 		{
