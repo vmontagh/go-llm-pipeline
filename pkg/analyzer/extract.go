@@ -195,7 +195,7 @@ func Extract[T any](ctx context.Context, a TextAnalyzer, req ExtractRequest, opt
 	}
 	check, err := groundingCheck[T](cfg.grounding)
 	if err != nil {
-		return zero, err
+		return zero, fmt.Errorf("configuring grounding: %w", err)
 	}
 
 	var (
