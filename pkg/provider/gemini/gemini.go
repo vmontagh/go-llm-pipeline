@@ -415,7 +415,7 @@ func parseEvent(data []byte) (parsedEvent, error) {
 
 // send posts req to method. It returns the open body on 200 OK, and
 // otherwise a nil body and the failed result.
-func (t *transport) send(ctx context.Context, lease *provpkg.Lease[string], req generateContentRequest, method string) (io.ReadCloser, provpkg.CallResult) {
+func (t *transport) send(ctx context.Context, lease *provpkg.Lease[string], req any, method string) (io.ReadCloser, provpkg.CallResult) {
 	reqB, err := json.Marshal(req)
 	if err != nil {
 		return nil, terminal(fmt.Errorf("marshaling gemini request: %w", err))
@@ -545,14 +545,18 @@ func terminal(err error) provpkg.CallResult {
 	return provpkg.CallResult{Outcome: provpkg.OutcomeTerminal, Err: backoff.Permanent(err)}
 }
 
-// endpoint returns the URL of method. Like the Google SDKs, a model name
-// without a resource prefix (e.g. "tunedModels/x") is a base model.
+// endpoint returns the URL of method.
 func (t *transport) endpoint(method string) string {
-	name := t.model
-	if !strings.Contains(name, "/") {
-		name = modelResourcePrefix + name
+	return t.baseURL + "/" + resourceName(t.model) + method
+}
+
+// resourceName returns the API name of model. Like the Google SDKs, a model
+// name without a resource prefix (e.g. "tunedModels/x") is a base model.
+func resourceName(model string) string {
+	if strings.Contains(model, "/") {
+		return model
 	}
-	return t.baseURL + "/" + name + method
+	return modelResourcePrefix + model
 }
 
 func (t *transport) buildRequest(msgs []provpkg.Message) generateContentRequest {

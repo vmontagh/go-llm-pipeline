@@ -1,0 +1,75 @@
+---
+version: 2
+interactions:
+    - id: 0
+      request:
+        proto: HTTP/1.1
+        proto_major: 1
+        proto_minor: 1
+        content_length: 82
+        transfer_encoding: []
+        trailer: {}
+        host: 127.0.0.1:63406
+        remote_addr: ""
+        request_uri: ""
+        body: |-
+            {
+              "model": "text-embedding-3-small",
+              "input": [
+                "hello",
+                "world"
+              ]
+            }
+        form: {}
+        headers:
+            Authorization:
+                - REDACTED
+            Content-Type:
+                - application/json
+        url: http://127.0.0.1:63406/embeddings
+        method: POST
+      response:
+        proto: HTTP/1.1
+        proto_major: 1
+        proto_minor: 1
+        transfer_encoding: []
+        trailer: {}
+        content_length: 367
+        uncompressed: false
+        body: |-
+            {
+              "object": "list",
+              "data": [
+                {
+                  "object": "embedding",
+                  "index": 1,
+                  "embedding": [
+                    0.8,
+                    0.6
+                  ]
+                },
+                {
+                  "object": "embedding",
+                  "index": 0,
+                  "embedding": [
+                    0.6,
+                    0.8
+                  ]
+                }
+              ],
+              "model": "text-embedding-3-small",
+              "usage": {
+                "prompt_tokens": 4,
+                "total_tokens": 4
+              }
+            }
+        headers:
+            Content-Length:
+                - "367"
+            Content-Type:
+                - application/json
+            Date:
+                - Mon, 30 Nov 2026 11:44:29 GMT
+        status: 200 OK
+        code: 200
+        duration: 583.459µs
