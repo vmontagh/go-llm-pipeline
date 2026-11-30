@@ -79,6 +79,12 @@ store on real embeddings, which fake unit-test vectors cannot stand in for:
   tagged `@unix` and skipped on other platforms, where `sqlitestore` refuses to
   open.
 
+### Retrieval-augmented prompts
+
+`features/retrieval.feature` indexes a small corpus with `pkg/retrieval`, then
+requires `Retrieve` to return exactly the expected IDs, best first, and
+`Augment` to render exactly the expected prompt.
+
 With `nomic-embed-text`, paraphrase pairs score about 0.92 and unrelated pairs
 at most about 0.53, so the 0.8 threshold leaves a wide margin. Re-check the
 margin when re-recording with a different model.

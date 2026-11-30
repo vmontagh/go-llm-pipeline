@@ -21,6 +21,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"github.com/vmontagh/go-llm-pipeline/pkg/provider/ollama"
+	"github.com/vmontagh/go-llm-pipeline/pkg/retrieval"
 	"github.com/vmontagh/go-llm-pipeline/pkg/vcrtest"
 	"github.com/vmontagh/go-llm-pipeline/pkg/vectorstore"
 	"github.com/vmontagh/go-llm-pipeline/pkg/vectorstore/sqlitestore"
@@ -80,6 +81,8 @@ type embedWorld struct {
 	original []vectorstore.Item
 	// sqlite is the reopened persistent store, closed in the After hook.
 	sqlite *sqlitestore.Store
+	// retriever indexes into store for the retrieval scenarios.
+	retriever *retrieval.Retriever
 }
 
 // initializeScenario registers the Before hook and step definitions. Steps get
@@ -106,6 +109,9 @@ func initializeScenario(t *testing.T, sc *godog.ScenarioContext) {
 		return w.iSaveToSQLiteAndReopen(ctx, t.TempDir())
 	})
 	sc.Step(`^the reopened store ranks neighbors of "([^"]*)" exactly like the memory store$`, w.reopenedStoreRanksLikeMemory)
+	sc.Step(`^I index the following documents for retrieval:$`, w.iIndexDocumentsForRetrieval)
+	sc.Step(`^retrieving (\d+) documents for "([^"]*)" returns exactly these ids:$`, w.retrievingReturns)
+	sc.Step(`^augmenting a prompt with (\d+) documents for "([^"]*)" renders:$`, w.augmentingRenders)
 }
 
 // reset clears per-scenario state and derives the cassette name from the
@@ -119,6 +125,7 @@ func (w *embedWorld) reset(scenario *godog.Scenario) {
 	w.expected = make(map[string]vectorstore.Item)
 	w.original = nil
 	w.sqlite = nil
+	w.retriever = nil
 }
 
 // liveHost returns the Ollama endpoint for the live lane.

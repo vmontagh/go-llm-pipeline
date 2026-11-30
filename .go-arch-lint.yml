@@ -51,6 +51,8 @@ components:
     in: pkg/semcache/**
   promptregistry:
     in: pkg/promptregistry/**
+  retrieval:
+    in: pkg/retrieval/**
   cost:
     in: pkg/cost
   costtest:
@@ -244,6 +246,14 @@ deps:
     mayDependOn:
       - promptregistry
 
+  retrieval:
+    anyProjectDeps: false
+    anyVendorDeps: true
+    mayDependOn:
+      - vectorstore
+      - promptregistry
+      - retrieval
+
   cost:
     anyProjectDeps: false
     anyVendorDeps: true
@@ -280,3 +290,5 @@ deps:
       - ollama
       - vectorstore
       - vcrtest
+      - retrieval
+      - promptregistry
