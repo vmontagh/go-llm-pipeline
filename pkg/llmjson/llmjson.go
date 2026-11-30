@@ -399,7 +399,10 @@ func (p *parser) unicode(rest string) bool {
 	switch {
 	case n == len(hex) && len(rest) >= unicodeEscapeLen:
 		p.emit(unicodeEscapeLen)
-	case after == "", p.inFence && isLineBreak(after[0]) && fenceLine(after):
+	case after == "":
+		return false
+	case p.inFence && isLineBreak(after[0]) && fenceLine(after):
+		p.end = p.pos + escapeLen + n
 		return false
 	default:
 		p.keepBackslash()
