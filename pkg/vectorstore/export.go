@@ -39,6 +39,10 @@ func (s *MemoryStore) WriteTo(w io.Writer) (int64, error) {
 		return 0, fmt.Errorf("exporting store: %w", err)
 	}
 	n, err := w.Write(data)
+	if err == nil && n < len(data) {
+		// A short write without an error would leave a truncated backup.
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		return int64(n), fmt.Errorf("exporting store: %w", err)
 	}

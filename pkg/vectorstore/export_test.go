@@ -36,6 +36,11 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errWrite }
 
+// shortWriter accepts only the first byte of each write and reports no error.
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) { return min(len(p), 1), nil }
+
 // exported returns what s.WriteTo writes.
 func exported(t *testing.T, s *vectorstore.MemoryStore) string {
 	t.Helper()
@@ -69,6 +74,7 @@ func TestMemoryStoreWriteTo(t *testing.T) {
 		{name: "items_sorted_by_id", seed: []vectorstore.Item{b, a}, want: result{Out: exportTwo, N: int64(len(exportTwo))}},
 		{name: "dimension_kept_after_deleting_every_item", seed: []vectorstore.Item{pinned}, delete: pinned.ID, want: result{Out: exportPinned, N: int64(len(exportPinned))}},
 		{name: "write_error", seed: []vectorstore.Item{a}, w: failingWriter{}, want: result{Err: errWrite}},
+		{name: "short_write", seed: []vectorstore.Item{a}, w: shortWriter{}, want: result{N: 1, Err: io.ErrShortWrite}},
 		{name: "empty_metadata_kept", seed: []vectorstore.Item{{ID: "e", Vector: vectorstore.Vector{1, 0}, Metadata: map[string]string{}}}, want: result{Out: exportEmptyMetadata, N: int64(len(exportEmptyMetadata))}},
 		{name: "invalid_utf8_id", seed: []vectorstore.Item{{ID: invalidUTF8, Vector: vectorstore.Vector{1, 0}}}, want: result{Err: vectorstore.ErrInvalidUTF8}},
 		{name: "invalid_utf8_metadata_key", seed: []vectorstore.Item{{ID: "a", Vector: vectorstore.Vector{1, 0}, Metadata: map[string]string{invalidUTF8: "v"}}}, want: result{Err: vectorstore.ErrInvalidUTF8}},
