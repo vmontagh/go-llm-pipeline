@@ -29,6 +29,12 @@ var (
 	ErrMaxAttemptsExceeded = errors.New("analyzer: extraction exceeded max attempts")
 	// ErrNilAnalyzer is returned when Extract is called with a nil TextAnalyzer.
 	ErrNilAnalyzer = errors.New("analyzer: nil TextAnalyzer passed to Extract")
+	// ErrUngrounded is returned (and fed back to the model) when a result
+	// quotes text that does not appear in the source; see WithGrounding.
+	ErrUngrounded = errors.New("analyzer: quote not found in source")
+	// ErrOptionType is returned before any provider call when a typed option
+	// such as WithGrounding was built for a type other than Extract's T.
+	ErrOptionType = errors.New("analyzer: option type does not match Extract type")
 )
 
 // PublishFn is the event callback shape shared by Analyze and ExtractRequest.
@@ -69,6 +75,9 @@ type FeedbackInput struct {
 	ParseError error
 	// Fields lists the field-level violations when schema validation failed.
 	Fields []*FieldError
+	// Ungrounded lists the quotes missing from the source when a WithGrounding
+	// check failed.
+	Ungrounded []string
 }
 
 type extractConfig struct {
@@ -77,6 +86,7 @@ type extractConfig struct {
 	schemaSet   bool
 	strict      bool
 	formatter   func(FeedbackInput) string
+	grounding   *grounding
 }
 
 // ExtractOption configures Extract.
@@ -183,6 +193,10 @@ func Extract[T any](ctx context.Context, a TextAnalyzer, req ExtractRequest, opt
 	if err != nil {
 		return zero, fmt.Errorf("marshaling schema: %w", err)
 	}
+	check, err := groundingCheck[T](cfg.grounding)
+	if err != nil {
+		return zero, err
+	}
 
 	var (
 		lastErr      error
@@ -200,6 +214,9 @@ func Extract[T any](ctx context.Context, a TextAnalyzer, req ExtractRequest, opt
 		}
 
 		value, feedback, err := decodeAndValidate[T](schema, raw, cfg.strict)
+		if err == nil {
+			feedback, err = check(value, schema, raw)
+		}
 		if err == nil {
 			return value, nil
 		}
@@ -314,7 +331,7 @@ func buildPrompt(base, schemaJSON string, feedback *FeedbackInput, formatter fun
 // attempt for the next prompt. It distinguishes malformed JSON from a
 // syntactically valid response that did not match the required structure
 // (ErrDecode) so the model gets actionable guidance.
-func defaultFeedback(in FeedbackInput) string {
+func defaultFeedback(in FeedbackInput) string { //nolint:gocritic // WithFeedbackFormatter takes FeedbackInput by value.
 	var b strings.Builder
 	b.WriteString("Your previous response was invalid and must be corrected.")
 	if in.ParseError != nil {
@@ -330,6 +347,12 @@ func defaultFeedback(in FeedbackInput) string {
 		for _, fe := range in.Fields {
 			b.WriteString("\n- ")
 			b.WriteString(fe.Error())
+		}
+	}
+	if len(in.Ungrounded) > 0 {
+		b.WriteString("\nThese quotes do not appear in the source text. Copy each quote exactly from the source, or drop the item:")
+		for _, q := range in.Ungrounded {
+			fmt.Fprintf(&b, "\n- %q", q)
 		}
 	}
 	b.WriteString("\nReturn only the corrected JSON object, with no surrounding text.")

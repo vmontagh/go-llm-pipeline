@@ -104,6 +104,54 @@ func ExampleExtract() {
 	// Ada Lovelace 1815
 }
 
+// ExampleWithGrounding extracts rules that must quote the source text. The
+// first reply paraphrases a rule, so Extract asks again and the model copies
+// the quote exactly.
+func ExampleWithGrounding() {
+	rec, err := llmvcr.New("testdata/cassettes/example_grounding", llmvcr.ModeReplayOnly)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer stop(rec)
+	a, err := analyzer.NewTextBuilder(replayProvider(rec)).Build()
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	type rule struct {
+		Rule  string `json:"rule"`
+		Quote string `json:"quote"`
+	}
+	type policy struct {
+		Rules []rule `json:"rules"`
+	}
+	const groupRules = "Photos must be taken within the last 30 days. No watermarks or borders."
+	quotes := func(p policy) []string {
+		out := make([]string, len(p.Rules))
+		for i, r := range p.Rules {
+			out[i] = r.Quote
+		}
+		return out
+	}
+	got, err := analyzer.Extract[policy](context.Background(), a, analyzer.ExtractRequest{
+		Prompt: "List the posting rules in this group description, quoting the text of each rule:\n" + groupRules,
+		JobID:  "job-1",
+	}, analyzer.WithGrounding(groupRules, quotes))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, r := range got.Rules {
+		fmt.Printf("%s: %q\n", r.Rule, r.Quote)
+	}
+
+	// Output:
+	// recent photos only: "Photos must be taken within the last 30 days."
+	// no watermarks: "No watermarks or borders."
+}
+
 // ExampleTemplate_AnalyzeWithTools lets the model call a typed Go function
 // before it answers.
 func ExampleTemplate_AnalyzeWithTools() {
