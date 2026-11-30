@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -67,6 +68,17 @@ func CheckQuotes(source string, quotes []string, opts ...QuoteOption) error {
 // normalizeQuote decodes HTML entities, folds typographic punctuation and
 // letter case, trims s and collapses each whitespace run to one space.
 func normalizeQuote(s string) string {
-	s = strings.ToLower(typographicFolds.Replace(html.UnescapeString(s)))
+	s = strings.Map(foldCase, typographicFolds.Replace(html.UnescapeString(s)))
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// foldCase maps r to the smallest rune in its Unicode case-folding orbit, so
+// every case variant compares equal. strings.ToLower misses some, such as the
+// Greek final sigma: it lowers "Σ" to "σ", never to "ς".
+func foldCase(r rune) rune {
+	smallest := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		smallest = min(smallest, f)
+	}
+	return smallest
 }
