@@ -1,0 +1,254 @@
+package embedding_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+
+	provpkg "github.com/vmontagh/go-llm-pipeline/pkg/provider"
+	"github.com/vmontagh/go-llm-pipeline/pkg/provider/internal/embedding"
+)
+
+func TestValidate(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		model  string
+		inputs []string
+		want   error
+	}{
+		{name: "valid", model: "m", inputs: []string{"a", "b"}},
+		{name: "no_inputs", model: "m", want: provpkg.ErrEmptyInput},
+		{name: "empty_input", model: "m", inputs: []string{"a", ""}, want: provpkg.ErrEmptyInput},
+		{name: "empty_model", inputs: []string{"a"}, want: provpkg.ErrEmptyModel},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := embedding.Validate(tc.model, tc.inputs)
+			if diff := cmp.Diff(tc.want, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Validate(%q, %q) mismatch (-want +got):\n%s", tc.model, tc.inputs, diff)
+			}
+		})
+	}
+}
+
+func TestCheck(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		embeddings [][]float64
+		wantN      int
+		wantErr    error
+	}{
+		{name: "valid", embeddings: [][]float64{{1, 0}, {0, 1}}, wantN: 2},
+		{name: "wrong_count", embeddings: [][]float64{{1, 0}}, wantN: 2, wantErr: provpkg.ErrInvalidResponsePart},
+		{name: "mixed_dimensions", embeddings: [][]float64{{1, 0}, {1}}, wantN: 2, wantErr: provpkg.ErrDimensionMismatch},
+		{name: "empty_vectors", embeddings: [][]float64{{}}, wantN: 1, wantErr: provpkg.ErrInvalidResponsePart},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := embedding.Check(tc.embeddings, tc.wantN)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Check() error mismatch (-want +got):\n%s", diff)
+			}
+			if tc.wantErr == nil {
+				if diff := cmp.Diff(tc.embeddings, got); diff != "" {
+					t.Errorf("Check() mismatch (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+// fakeClock drives both the key pool and the retrier's sleeps.
+type fakeClock struct {
+	now    time.Time
+	sleeps []time.Duration
+}
+
+func (c *fakeClock) Now() time.Time { return c.now }
+
+func (c *fakeClock) sleep(ctx context.Context, d time.Duration) error {
+	c.sleeps = append(c.sleeps, d)
+	c.now = c.now.Add(d)
+	return ctx.Err()
+}
+
+// statusClassifier treats 500 as a server error and 429 as a rate limit.
+type statusClassifier struct{}
+
+func (statusClassifier) ClassifyError(in provpkg.ClassifyInput, _ provpkg.RetryContext) provpkg.ErrorTier {
+	switch in.StatusCode {
+	case http.StatusInternalServerError:
+		return provpkg.TierShortTransient
+	case http.StatusTooManyRequests:
+		return provpkg.TierShortRateLimit
+	default:
+		return provpkg.TierTerminal
+	}
+}
+
+func (statusClassifier) EnrichError(tier provpkg.ErrorTier, rawErr error, _ []byte) error {
+	if tier == provpkg.TierShortRateLimit {
+		return fmt.Errorf("%w: %w", provpkg.ErrRateLimitExceeded, rawErr)
+	}
+	return rawErr
+}
+
+const (
+	baseBackoff = time.Second
+	maxBackoff  = 3 * time.Second
+	retryAfter  = 7 * time.Second
+)
+
+var (
+	vectors = [][]float64{{1, 0}}
+
+	succeeded   = attemptResult{embeddings: vectors, res: provpkg.CallResult{Outcome: provpkg.OutcomeSuccess}}
+	serverError = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusInternalServerError, Err: provpkg.ErrUnexpectedStatus}}
+	rateLimited = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusTooManyRequests, Err: provpkg.ErrUnexpectedStatus}}
+	badRequest  = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusBadRequest, Err: provpkg.ErrUnexpectedStatus}}
+	// unreadable is terminal even though its status alone would be retried.
+	unreadable = attemptResult{res: provpkg.CallResult{Outcome: provpkg.OutcomeTerminal, StatusCode: http.StatusInternalServerError, Err: provpkg.ErrInvalidResponsePart}}
+)
+
+type attemptResult struct {
+	embeddings [][]float64
+	res        provpkg.CallResult
+}
+
+// newRetrier returns a Retrier over keys whose first key is cooling for
+// cooled, and the clock it runs on.
+func newRetrier(t *testing.T, keys []string, maxRetries int, cooled time.Duration) (*embedding.Retrier, *fakeClock) {
+	t.Helper()
+	clk := &fakeClock{now: time.Unix(0, 0)}
+	pool := provpkg.NewKeyPoolWithClock(keys, clk)
+	if cooled > 0 {
+		lease, err := pool.Acquire(t.Context())
+		if err != nil {
+			t.Fatalf("Acquire() = %v, want nil", err)
+		}
+		lease.MarkCooldown(provpkg.TierPolicy{Cooldown: cooled}, 0)
+	}
+	return &embedding.Retrier{
+		Keys:        pool,
+		Classifier:  statusClassifier{},
+		MaxRetries:  maxRetries,
+		BaseBackoff: baseBackoff,
+		MaxBackoff:  maxBackoff,
+		Sleep:       clk.sleep,
+	}, clk
+}
+
+func TestRetrierDo(t *testing.T) {
+	t.Parallel()
+	type result struct {
+		Embeddings [][]float64
+		Keys       []string
+		Sleeps     []time.Duration
+		// Available is the number of keys not cooling when Do returns.
+		Available int
+		Err       error
+	}
+	tests := []struct {
+		name       string
+		keys       []string
+		maxRetries int
+		cooled     time.Duration
+		attempts   []attemptResult
+		want       result
+	}{
+		{name: "first_try", keys: []string{"k1"}, attempts: []attemptResult{succeeded}, want: result{Embeddings: vectors, Keys: []string{"k1"}, Available: 1}},
+		{
+			name: "server_error_retries", keys: []string{"k1"}, maxRetries: 1,
+			attempts: []attemptResult{serverError, succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1", "k1"}, Sleeps: []time.Duration{baseBackoff}, Available: 1},
+		},
+		{
+			name: "rate_limit_switches_key", keys: []string{"k1", "k2"}, maxRetries: 1,
+			attempts: []attemptResult{rateLimited, succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1", "k2"}, Sleeps: []time.Duration{baseBackoff}, Available: 2},
+		},
+		{
+			name: "retry_after_is_honored", keys: []string{"k1"}, maxRetries: 1,
+			attempts: []attemptResult{{res: provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, StatusCode: http.StatusTooManyRequests, RetryAfter: retryAfter}}, succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1", "k1"}, Sleeps: []time.Duration{retryAfter}, Available: 1},
+		},
+		{
+			name: "waits_for_a_cooling_key", keys: []string{"k1"}, maxRetries: 1, cooled: retryAfter,
+			attempts: []attemptResult{succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1"}, Sleeps: []time.Duration{retryAfter}, Available: 1},
+		},
+		{
+			name: "backoff_doubles_up_to_the_cap", keys: []string{"k1"}, maxRetries: 3,
+			attempts: []attemptResult{serverError, serverError, serverError, succeeded},
+			want:     result{Embeddings: vectors, Keys: []string{"k1", "k1", "k1", "k1"}, Sleeps: []time.Duration{baseBackoff, 2 * baseBackoff, maxBackoff}, Available: 1},
+		},
+		{
+			name: "server_errors_leave_the_key_available", keys: []string{"k1"}, maxRetries: 1,
+			attempts: []attemptResult{serverError, serverError},
+			want:     result{Keys: []string{"k1", "k1"}, Sleeps: []time.Duration{baseBackoff}, Available: 1, Err: provpkg.ErrUnexpectedStatus},
+		},
+		{
+			name: "rate_limits_leave_the_key_cooling", keys: []string{"k1"}, maxRetries: 1,
+			attempts: []attemptResult{rateLimited, rateLimited},
+			want:     result{Keys: []string{"k1", "k1"}, Sleeps: []time.Duration{baseBackoff}, Err: provpkg.ErrRateLimitExceeded},
+		},
+		{name: "terminal_status", keys: []string{"k1"}, maxRetries: 1, attempts: []attemptResult{badRequest}, want: result{Keys: []string{"k1"}, Available: 1, Err: provpkg.ErrUnexpectedStatus}},
+		{name: "terminal_outcome_is_not_retried", keys: []string{"k1"}, maxRetries: 1, attempts: []attemptResult{unreadable}, want: result{Keys: []string{"k1"}, Available: 1, Err: provpkg.ErrInvalidResponsePart}},
+		{name: "no_keys", want: result{Err: provpkg.ErrMissingAPIKey}},
+		{
+			name: "wrong_count", keys: []string{"k1"},
+			attempts: []attemptResult{{embeddings: [][]float64{{1}, {1}}, res: succeeded.res}},
+			want:     result{Keys: []string{"k1"}, Available: 1, Err: provpkg.ErrInvalidResponsePart},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, clk := newRetrier(t, tc.keys, tc.maxRetries, tc.cooled)
+			var keys []string
+
+			embs, err := r.Do(t.Context(), len(vectors), func(_ context.Context, lease *provpkg.Lease[string]) ([][]float64, provpkg.CallResult) {
+				a := tc.attempts[len(keys)]
+				keys = append(keys, lease.Value)
+				return a.embeddings, a.res
+			})
+
+			got := result{Embeddings: embs, Keys: keys, Sleeps: clk.sleeps, Available: r.Keys.Available(), Err: err}
+			if diff := cmp.Diff(tc.want, got, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Do() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSleepContext(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	tests := []struct {
+		name string
+		d    time.Duration
+		want error
+	}{
+		{name: "zero_returns_the_context_error", want: context.Canceled},
+		{name: "canceled_while_waiting", d: time.Hour, want: context.Canceled},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := embedding.SleepContext(ctx, tc.d)
+			if diff := cmp.Diff(tc.want, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("SleepContext(%v) mismatch (-want +got):\n%s", tc.d, diff)
+			}
+		})
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/vmontagh/go-llm-pipeline/pkg/httputil"
 	provpkg "github.com/vmontagh/go-llm-pipeline/pkg/provider"
+	"github.com/vmontagh/go-llm-pipeline/pkg/provider/internal/embedding"
 	"github.com/vmontagh/go-llm-pipeline/pkg/trace"
 )
 
@@ -24,19 +25,18 @@ const (
 	defaultEmbedMaxBackoff  = 5 * time.Second
 )
 
-// Sentinel errors returned by the Embedder. Callers use errors.Is to detect a
-// category without inspecting error text.
+// Sentinel errors returned by the Embedder. They are the shared provider
+// sentinels, so errors.Is works the same for every embedder.
 var (
 	// ErrEmptyInput is returned when an input string is empty or a batch has
 	// no inputs.
-	ErrEmptyInput = errors.New("empty input")
+	ErrEmptyInput = provpkg.ErrEmptyInput
 	// ErrEmptyModel is returned when the embedder was constructed without a
 	// model name.
-	ErrEmptyModel = errors.New("empty model")
+	ErrEmptyModel = provpkg.ErrEmptyModel
 	// ErrDimensionMismatch is returned when a batch response contains
-	// embeddings of differing lengths, which would make similarity scoring
-	// undefined downstream.
-	ErrDimensionMismatch = errors.New("dimension mismatch")
+	// embeddings of differing lengths.
+	ErrDimensionMismatch = provpkg.ErrDimensionMismatch
 )
 
 // embedRequest is the JSON body sent to Ollama's /api/embed endpoint. Input is
@@ -128,15 +128,8 @@ func (e *Embedder) Model() string { return e.model }
 
 // Embed returns the embedding vector for a single input string.
 func (e *Embedder) Embed(ctx context.Context, input string) ([]float64, error) {
-	var verr error
-	if input == "" {
-		verr = errors.Join(verr, ErrEmptyInput)
-	}
-	if e.model == "" {
-		verr = errors.Join(verr, ErrEmptyModel)
-	}
-	if verr != nil {
-		return nil, verr
+	if err := embedding.Validate(e.model, []string{input}); err != nil {
+		return nil, err
 	}
 	embs, err := e.embed(ctx, input, 1)
 	if err != nil {
@@ -150,20 +143,8 @@ func (e *Embedder) Embed(ctx context.Context, input string) ([]float64, error) {
 // dimension; a batch that returns mismatched dimensions yields
 // ErrDimensionMismatch.
 func (e *Embedder) EmbedBatch(ctx context.Context, inputs []string) ([][]float64, error) {
-	var verr error
-	if len(inputs) == 0 {
-		verr = errors.Join(verr, ErrEmptyInput)
-	}
-	for i, in := range inputs {
-		if in == "" {
-			verr = errors.Join(verr, fmt.Errorf("%w: input at index %d", ErrEmptyInput, i))
-		}
-	}
-	if e.model == "" {
-		verr = errors.Join(verr, ErrEmptyModel)
-	}
-	if verr != nil {
-		return nil, verr
+	if err := embedding.Validate(e.model, inputs); err != nil {
+		return nil, err
 	}
 	return e.embed(ctx, inputs, len(inputs))
 }
@@ -187,7 +168,7 @@ func (e *Embedder) embed(ctx context.Context, input any, wantN int) ([][]float64
 		}
 		res := e.doEmbed(ctx, input)
 		if res.err == nil {
-			return validateEmbeddings(res.embeddings, wantN)
+			return embedding.Check(res.embeddings, wantN)
 		}
 		lastErr = res.err
 		if res.tier != provpkg.TierShortTransient && res.tier != provpkg.TierShortRateLimit {
@@ -237,24 +218,6 @@ func (e *Embedder) doEmbed(ctx context.Context, input any) embedResult {
 		return embedResult{tier: provpkg.TierTerminal, err: fmt.Errorf("%w: parsing embed response: %w", provpkg.ErrInvalidResponsePart, err)}
 	}
 	return embedResult{embeddings: er.Embeddings}
-}
-
-// validateEmbeddings enforces that the response holds exactly wantN vectors of
-// a single non-zero dimension.
-func validateEmbeddings(embeddings [][]float64, wantN int) ([][]float64, error) {
-	if len(embeddings) != wantN {
-		return nil, fmt.Errorf("%w: got %d embeddings, want %d", provpkg.ErrInvalidResponsePart, len(embeddings), wantN)
-	}
-	dim := len(embeddings[0])
-	for i, v := range embeddings {
-		if len(v) != dim {
-			return nil, fmt.Errorf("%w: embedding %d has dimension %d, want %d", ErrDimensionMismatch, i, len(v), dim)
-		}
-	}
-	if dim == 0 {
-		return nil, fmt.Errorf("%w: empty embedding vector", provpkg.ErrInvalidResponsePart)
-	}
-	return embeddings, nil
 }
 
 // sleepCtx waits for d or until ctx is cancelled, whichever comes first.

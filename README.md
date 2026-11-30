@@ -303,8 +303,8 @@ borderline conditions surface without blocking automation.
 | `pkg/llmjson` | Finds every JSON object in LLM output and repairs common faults: truncation, trailing or missing commas, comments, single quotes, Python literals, invalid escapes. |
 | `pkg/pipeline` | Concurrency utilities: generic worker-pool `Consume`, `PauseGate`, resumable runs (`Checkpoint`, `FileCheckpoint`, `Checkpointed`), and a dead-letter queue. |
 | `pkg/provider` | Concurrency-safe `KeyPool` of API credentials with per-key cooldown and rotation, and `Guard` for adaptive concurrency and a circuit breaker. |
-| `pkg/provider/openai` | Transport half of the analyzer Template Method for OpenAI. |
-| `pkg/provider/gemini` | Transport half of the analyzer Template Method for Gemini, calling the `generateContent` REST API over `net/http`. |
+| `pkg/provider/openai` | Transport half of the analyzer Template Method for OpenAI, plus an `Embedder` (`/embeddings`) that rotates over the API keys. |
+| `pkg/provider/gemini` | Transport half of the analyzer Template Method for Gemini, calling the `generateContent` REST API over `net/http`, plus an `Embedder` (`batchEmbedContents`) that rotates over the API keys. |
 | `pkg/provider/ollama` | Transport half of the analyzer Template Method for local Ollama, plus a local `Embedder` (`/api/embed`) that returns `[]float64` for `pkg/vectorstore`. |
 | `pkg/strategy` | Ensemble generation and judge-synthesis strategies (`Generator`/`Judge`). |
 | `pkg/policy` | Provider-agnostic retry/error taxonomy (tiers, `RetryPolicy`, error classification). |
