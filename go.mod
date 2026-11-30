@@ -3,7 +3,6 @@ module github.com/vmontagh/go-llm-pipeline
 go 1.26.11
 
 require (
-	github.com/blaze2305/partial-json-parser v0.1.1
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/cucumber/godog v0.16.0
 	github.com/cucumber/messages/go/v34 v34.2.1
