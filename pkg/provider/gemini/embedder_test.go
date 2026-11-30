@@ -40,6 +40,19 @@ func newEmbedder(t *testing.T, replies ...reply) (e *gemini.Embedder, sent *[]st
 	return gemini.NewEmbedder([]string{testAPIKey}, gemini.DefaultEmbeddingModel, gemini.WithHTTPClient(client)), &bodies
 }
 
+// embed calls Embed with the only input when one is set, else EmbedBatch.
+func embed(t *testing.T, e *gemini.Embedder, inputs []string, one bool) ([][]float64, error) {
+	t.Helper()
+	if !one {
+		return e.EmbedBatch(t.Context(), inputs)
+	}
+	v, err := e.Embed(t.Context(), inputs[0])
+	if v == nil {
+		return nil, err
+	}
+	return [][]float64{v}, err
+}
+
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -52,10 +65,12 @@ func apiStatus(err error) int {
 	return 0
 }
 
-func TestEmbedderEmbedBatch(t *testing.T) {
+func TestEmbedder(t *testing.T) {
 	t.Parallel()
+	const aRequest = `{"requests":[{"model":"models/gemini-embedding-001","content":{"parts":[{"text":"a"}]}}]}`
 	const abRequest = `{"requests":[{"model":"models/gemini-embedding-001","content":{"parts":[{"text":"a"}]}},{"model":"models/gemini-embedding-001","content":{"parts":[{"text":"b"}]}}]}`
 	var (
+		a         = []string{"a"}
 		ab        = []string{"a", "b"}
 		ok        = reply{body: `{"embeddings":[{"values":[1,0]},{"values":[0,1]}]}`}
 		throttled = reply{status: http.StatusTooManyRequests}
@@ -68,8 +83,10 @@ func TestEmbedderEmbedBatch(t *testing.T) {
 		Err       error
 	}
 	tests := []struct {
-		name    string
-		inputs  []string
+		name   string
+		inputs []string
+		// one calls Embed instead of EmbedBatch.
+		one     bool
 		replies []reply
 		want    result
 	}{
@@ -80,6 +97,9 @@ func TestEmbedderEmbedBatch(t *testing.T) {
 		{name: "malformed_json", inputs: ab, replies: []reply{{body: `{"embeddings":`}}, want: result{Sent: []string{abRequest}, Err: provpkg.ErrInvalidResponsePart}},
 		{name: "missing_embedding", inputs: ab, replies: []reply{{body: `{"embeddings":[{"values":[1,0]}]}`}}, want: result{Sent: []string{abRequest}, Err: provpkg.ErrInvalidResponsePart}},
 		{name: "mixed_dimensions", inputs: ab, replies: []reply{{body: `{"embeddings":[{"values":[1,0]},{"values":[1]}]}`}}, want: result{Sent: []string{abRequest}, Err: provpkg.ErrDimensionMismatch}},
+		{name: "embed_one_input", inputs: a, one: true, replies: []reply{{body: `{"embeddings":[{"values":[1,0]}]}`}}, want: result{Embeddings: [][]float64{{1, 0}}, Sent: []string{aRequest}}},
+		{name: "embed_empty_input", inputs: []string{""}, one: true, replies: []reply{{body: `{"embeddings":[{"values":[1,0]}]}`}}, want: result{Err: provpkg.ErrEmptyInput}},
+		{name: "embed_bad_request", inputs: a, one: true, replies: []reply{{status: http.StatusBadRequest}}, want: result{Sent: []string{aRequest}, APIStatus: http.StatusBadRequest}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,14 +107,14 @@ func TestEmbedderEmbedBatch(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e, sent := newEmbedder(t, tc.replies...)
 
-				embs, err := e.EmbedBatch(t.Context(), tc.inputs)
+				embs, err := embed(t, e, tc.inputs, tc.one)
 
 				got := result{Embeddings: embs, Sent: *sent, APIStatus: apiStatus(err), Err: err}
 				if got.APIStatus != 0 {
 					got.Err = nil
 				}
 				if diff := cmp.Diff(tc.want, got, cmpopts.EquateErrors()); diff != "" {
-					t.Errorf("EmbedBatch(%q) mismatch (-want +got):\n%s", tc.inputs, diff)
+					t.Errorf("embed(%q, one=%t) mismatch (-want +got):\n%s", tc.inputs, tc.one, diff)
 				}
 			})
 		})
@@ -110,11 +130,13 @@ func TestEmbedderReplay(t *testing.T) {
 	tests := []struct {
 		name     string
 		cassette string
-		inputs   []string
-		reply    string
-		want     [][]float64
+		// one calls Embed instead of EmbedBatch.
+		one    bool
+		inputs []string
+		reply  string
+		want   [][]float64
 	}{
-		{name: "one_input", cassette: "embeddings", inputs: []string{"hello"}, reply: `{"embeddings":[{"values":[0.6,0.8]}]}`, want: [][]float64{{0.6, 0.8}}},
+		{name: "one_input", cassette: "embeddings", one: true, inputs: []string{"hello"}, reply: `{"embeddings":[{"values":[0.6,0.8]}]}`, want: [][]float64{{0.6, 0.8}}},
 		{
 			name: "batch_in_input_order", cassette: "embeddings_batch", inputs: []string{"hello", "world"},
 			reply: `{"embeddings":[{"values":[0.6,0.8]},{"values":[0.8,0.6]}]}`, want: [][]float64{{0.6, 0.8}, {0.8, 0.6}},
@@ -126,13 +148,13 @@ func TestEmbedderReplay(t *testing.T) {
 			baseURL := vcrtest.StubURL(t, "application/json", tc.reply)
 			e := gemini.NewEmbedder([]string{testAPIKey}, gemini.DefaultEmbeddingModel, gemini.WithBaseURL(baseURL), gemini.WithHTTPClient(vcrtest.Client(t, tc.cassette)))
 
-			got, err := e.EmbedBatch(t.Context(), tc.inputs)
+			got, err := embed(t, e, tc.inputs, tc.one)
 			if err != nil {
-				t.Fatalf("EmbedBatch(%q) = %v, want nil", tc.inputs, err)
+				t.Fatalf("embed(%q, one=%t) = %v, want nil", tc.inputs, tc.one, err)
 			}
 
 			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("EmbedBatch(%q) mismatch (-want +got):\n%s", tc.inputs, diff)
+				t.Errorf("embed(%q, one=%t) mismatch (-want +got):\n%s", tc.inputs, tc.one, diff)
 			}
 		})
 	}

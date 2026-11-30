@@ -41,14 +41,29 @@ func newEmbedder(t *testing.T, replies ...reply) (e *openai.Embedder, sent *[]st
 	return openai.NewEmbedder([]string{testKey}, openai.DefaultEmbeddingModel, openai.WithHTTPClient(client)), &bodies
 }
 
+// embed calls Embed with the only input when one is set, else EmbedBatch.
+func embed(t *testing.T, e *openai.Embedder, inputs []string, one bool) ([][]float64, error) {
+	t.Helper()
+	if !one {
+		return e.EmbedBatch(t.Context(), inputs)
+	}
+	v, err := e.Embed(t.Context(), inputs[0])
+	if v == nil {
+		return nil, err
+	}
+	return [][]float64{v}, err
+}
+
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestEmbedderEmbedBatch(t *testing.T) {
+func TestEmbedder(t *testing.T) {
 	t.Parallel()
+	const aRequest = `{"model":"text-embedding-3-small","input":["a"]}`
 	const abRequest = `{"model":"text-embedding-3-small","input":["a","b"]}`
 	var (
+		a  = []string{"a"}
 		ab = []string{"a", "b"}
 		// ok lists the vectors out of order, as the API may.
 		ok        = reply{body: `{"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}`}
@@ -61,8 +76,10 @@ func TestEmbedderEmbedBatch(t *testing.T) {
 		Err        error
 	}
 	tests := []struct {
-		name    string
-		inputs  []string
+		name   string
+		inputs []string
+		// one calls Embed instead of EmbedBatch.
+		one     bool
 		replies []reply
 		want    result
 	}{
@@ -76,6 +93,9 @@ func TestEmbedderEmbedBatch(t *testing.T) {
 		{name: "repeated_index", inputs: ab, replies: []reply{{body: `{"data":[{"index":0,"embedding":[1,0]},{"index":0,"embedding":[0,1]}]}`}}, want: result{Sent: []string{abRequest}, Err: provpkg.ErrInvalidResponsePart}},
 		{name: "missing_embedding", inputs: ab, replies: []reply{{body: `{"data":[{"index":0,"embedding":[1,0]}]}`}}, want: result{Sent: []string{abRequest}, Err: provpkg.ErrInvalidResponsePart}},
 		{name: "mixed_dimensions", inputs: ab, replies: []reply{{body: `{"data":[{"index":0,"embedding":[1,0]},{"index":1,"embedding":[1]}]}`}}, want: result{Sent: []string{abRequest}, Err: provpkg.ErrDimensionMismatch}},
+		{name: "embed_one_input", inputs: a, one: true, replies: []reply{{body: `{"data":[{"index":0,"embedding":[1,0]}]}`}}, want: result{Embeddings: [][]float64{{1, 0}}, Sent: []string{aRequest}}},
+		{name: "embed_empty_input", inputs: []string{""}, one: true, replies: []reply{{body: `{"data":[{"index":0,"embedding":[1,0]}]}`}}, want: result{Err: provpkg.ErrEmptyInput}},
+		{name: "embed_bad_request", inputs: a, one: true, replies: []reply{{status: http.StatusBadRequest}}, want: result{Sent: []string{aRequest}, Err: provpkg.ErrUnexpectedStatus}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,11 +103,11 @@ func TestEmbedderEmbedBatch(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e, sent := newEmbedder(t, tc.replies...)
 
-				embs, err := e.EmbedBatch(t.Context(), tc.inputs)
+				embs, err := embed(t, e, tc.inputs, tc.one)
 
 				got := result{Embeddings: embs, Sent: *sent, Err: err}
 				if diff := cmp.Diff(tc.want, got, cmpopts.EquateErrors()); diff != "" {
-					t.Errorf("EmbedBatch(%q) mismatch (-want +got):\n%s", tc.inputs, diff)
+					t.Errorf("embed(%q, one=%t) mismatch (-want +got):\n%s", tc.inputs, tc.one, diff)
 				}
 			})
 		})
@@ -103,12 +123,14 @@ func TestEmbedderReplay(t *testing.T) {
 	tests := []struct {
 		name     string
 		cassette string
-		inputs   []string
-		reply    string
-		want     [][]float64
+		// one calls Embed instead of EmbedBatch.
+		one    bool
+		inputs []string
+		reply  string
+		want   [][]float64
 	}{
 		{
-			name: "one_input", cassette: "embeddings", inputs: []string{"hello"},
+			name: "one_input", cassette: "embeddings", one: true, inputs: []string{"hello"},
 			reply: `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.6,0.8]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":2,"total_tokens":2}}`,
 			want:  [][]float64{{0.6, 0.8}},
 		},
@@ -124,13 +146,13 @@ func TestEmbedderReplay(t *testing.T) {
 			baseURL := vcrtest.StubURL(t, "application/json", tc.reply)
 			e := openai.NewEmbedder([]string{testKey}, openai.DefaultEmbeddingModel, openai.WithBaseURL(baseURL), openai.WithHTTPClient(vcrtest.Client(t, tc.cassette)))
 
-			got, err := e.EmbedBatch(t.Context(), tc.inputs)
+			got, err := embed(t, e, tc.inputs, tc.one)
 			if err != nil {
-				t.Fatalf("EmbedBatch(%q) = %v, want nil", tc.inputs, err)
+				t.Fatalf("embed(%q, one=%t) = %v, want nil", tc.inputs, tc.one, err)
 			}
 
 			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("EmbedBatch(%q) mismatch (-want +got):\n%s", tc.inputs, diff)
+				t.Errorf("embed(%q, one=%t) mismatch (-want +got):\n%s", tc.inputs, tc.one, diff)
 			}
 		})
 	}
