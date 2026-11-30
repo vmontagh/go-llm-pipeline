@@ -54,6 +54,7 @@ func RunStoreConformance(t *testing.T, newStore func(tb testing.TB) Store) {
 
 	t.Run("AddNearestRoundTrip", func(t *testing.T) { testRoundTrip(t, newStore) })
 	t.Run("NearestOrdering", func(t *testing.T) { testNearestOrdering(t, newStore) })
+	t.Run("NearestMatching", func(t *testing.T) { testNearestMatching(t, newStore) })
 	t.Run("AddValidation", func(t *testing.T) { testAddValidation(t, newStore) })
 	t.Run("AddBatch", func(t *testing.T) { testAddBatch(t, newStore) })
 	t.Run("DimensionPinning", func(t *testing.T) { testDimensionPinning(t, newStore) })
@@ -217,6 +218,56 @@ func testNearestOrdering(t *testing.T, newStore func(tb testing.TB) Store) {
 			}
 			if diff := cmp.Diff(tc.wantScores, neighborScores(got), cmpopts.EquateApprox(0, approxScore)); diff != "" {
 				t.Errorf("Nearest(%v, %d) score mismatch (-want +got):\n%s", tc.query, tc.limit, diff)
+			}
+		})
+	}
+}
+
+// testNearestMatching checks that NearestMatching ranks only items whose
+// metadata matches the filter, so limit counts matching items only.
+func testNearestMatching(t *testing.T, newStore func(tb testing.TB) Store) {
+	t.Parallel()
+
+	const (
+		keyKind   = "kind"
+		keyLang   = "lang"
+		kindGroup = "group"
+		kindPhoto = "photo"
+		langEn    = "en"
+	)
+	// idEast scores highest but is a photo, so a filter for groups must skip it
+	// and still return two groups for limit 2.
+	seed := []vectorstore.Item{
+		{ID: idAlpha, Vector: vectorstore.Vector{1, 0.1}, Metadata: map[string]string{keyKind: kindGroup, keyLang: langEn}},
+		{ID: idEast, Vector: vectorstore.Vector{1, 0}, Metadata: map[string]string{keyKind: kindPhoto}},
+		{ID: idNorth, Vector: vectorstore.Vector{0, 1}, Metadata: map[string]string{keyKind: kindGroup, keyLang: ""}},
+		{ID: idZebra, Vector: vectorstore.Vector{1, 1}},
+	}
+	tests := []struct {
+		name    string
+		filter  map[string]string
+		limit   int
+		wantIDs []string
+	}{
+		{name: "nil_filter_matches_every_item", limit: 4, wantIDs: []string{idEast, idAlpha, idZebra, idNorth}},
+		{name: "limit_counts_only_matching_items", filter: map[string]string{keyKind: kindGroup}, limit: 2, wantIDs: []string{idAlpha, idNorth}},
+		{name: "every_filter_key_must_match", filter: map[string]string{keyKind: kindGroup, keyLang: langEn}, limit: 4, wantIDs: []string{idAlpha}},
+		{name: "empty_value_needs_the_key", filter: map[string]string{keyLang: ""}, limit: 4, wantIDs: []string{idNorth}},
+		{name: "no_matching_item", filter: map[string]string{keyKind: "video"}, limit: 4},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newStore(t)
+			mustAdd(t, s, seed...)
+
+			got, err := s.NearestMatching(t.Context(), vectorstore.Vector{1, 0}, tc.limit, tc.filter)
+			if err != nil {
+				t.Fatalf("NearestMatching(%v) = %v, want nil", tc.filter, err)
+			}
+			if diff := cmp.Diff(tc.wantIDs, neighborIDs(got)); diff != "" {
+				t.Errorf("NearestMatching(%v, %d) IDs (-want +got):\n%s", tc.filter, tc.limit, diff)
 			}
 		})
 	}

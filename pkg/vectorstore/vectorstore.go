@@ -71,6 +71,17 @@ type Item struct {
 	Metadata map[string]string
 }
 
+// HasMetadata reports whether every key in filter is present in the item's
+// metadata with the same value. An empty filter matches every item.
+func (i Item) HasMetadata(filter map[string]string) bool {
+	for k, want := range filter {
+		if got, ok := i.Metadata[k]; !ok || got != want {
+			return false
+		}
+	}
+	return true
+}
+
 // Neighbor is a single nearest-neighbor result. Score is the cosine similarity
 // between the query vector and Item's vector.
 type Neighbor struct {
