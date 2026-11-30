@@ -43,7 +43,7 @@ const (
 // nonmatchingFilter matches no seeded item, so a filtered query would return
 // nothing; validation and cancellation must still be reported.
 func nonmatchingFilter() map[string]string {
-	return map[string]string{"absent": "absent"}
+	return map[string]string{"absent_key": "absent_value"}
 }
 
 // RunStoreConformance runs the shared [Store] behavioral contract against a
