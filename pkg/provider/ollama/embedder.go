@@ -129,11 +129,11 @@ func (e *Embedder) Model() string { return e.model }
 // Embed returns the embedding vector for a single input string.
 func (e *Embedder) Embed(ctx context.Context, input string) ([]float64, error) {
 	if err := embedding.Validate(e.model, []string{input}); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validating ollama embedding request: %w", err)
 	}
 	embs, err := e.embed(ctx, input, 1)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("embedding with ollama: %w", err)
 	}
 	return embs[0], nil
 }
@@ -144,15 +144,21 @@ func (e *Embedder) Embed(ctx context.Context, input string) ([]float64, error) {
 // ErrDimensionMismatch.
 func (e *Embedder) EmbedBatch(ctx context.Context, inputs []string) ([][]float64, error) {
 	if err := embedding.Validate(e.model, inputs); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validating ollama embedding request: %w", err)
 	}
-	return e.embed(ctx, inputs, len(inputs))
+	embs, err := e.embed(ctx, inputs, len(inputs))
+	if err != nil {
+		return nil, fmt.Errorf("embedding with ollama: %w", err)
+	}
+	return embs, nil
 }
 
 // embed performs the request with bounded retries and validates that the
 // response contains wantN embeddings of a single, consistent dimension.
 func (e *Embedder) embed(ctx context.Context, input any, wantN int) ([][]float64, error) {
-	defer e.tracer.StartRegion(ctx, embedRegionName).End()
+	// The region starts now and ends when embed returns.
+	region := e.tracer.StartRegion(ctx, embedRegionName)
+	defer region.End()
 
 	var lastErr error
 	backoff := e.baseBackoff
@@ -168,11 +174,15 @@ func (e *Embedder) embed(ctx context.Context, input any, wantN int) ([][]float64
 		}
 		res := e.doEmbed(ctx, input)
 		if res.err == nil {
-			return embedding.Check(res.embeddings, wantN)
+			embs, err := embedding.Check(res.embeddings, wantN)
+			if err != nil {
+				return nil, fmt.Errorf("checking response: %w", err)
+			}
+			return embs, nil
 		}
 		lastErr = res.err
 		if res.tier != provpkg.TierShortTransient && res.tier != provpkg.TierShortRateLimit {
-			return nil, res.err
+			return nil, fmt.Errorf("attempt %d: %w", attempt+1, res.err)
 		}
 		if res.retryAfter > backoff {
 			backoff = res.retryAfter

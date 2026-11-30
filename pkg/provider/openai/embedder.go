@@ -55,7 +55,6 @@ func NewEmbedder(apiKeys []string, model string, opts ...ProviderOption) *Embedd
 		BaseBackoff:   embedding.DefaultBaseBackoff,
 		MaxBackoff:    embedding.DefaultMaxBackoff,
 		QuotaCooldown: embedding.DefaultQuotaCooldown,
-		Sleep:         embedding.SleepContext,
 	}}
 }
 
@@ -66,7 +65,7 @@ func (e *Embedder) Model() string { return e.t.model }
 func (e *Embedder) Embed(ctx context.Context, input string) ([]float64, error) {
 	embs, err := e.EmbedBatch(ctx, []string{input})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("embedding one input: %w", err)
 	}
 	return embs[0], nil
 }
@@ -75,9 +74,11 @@ func (e *Embedder) Embed(ctx context.Context, input string) ([]float64, error) {
 // order. All vectors have the same dimension.
 func (e *Embedder) EmbedBatch(ctx context.Context, inputs []string) ([][]float64, error) {
 	if err := embedding.Validate(e.t.model, inputs); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validating openai embedding request: %w", err)
 	}
-	defer e.t.tracer.StartRegion(ctx, embedTraceRegionName).End()
+	// The region starts now and ends when EmbedBatch returns.
+	region := e.t.tracer.StartRegion(ctx, embedTraceRegionName)
+	defer region.End()
 	embs, err := e.retrier.Do(ctx, len(inputs), func(ctx context.Context, lease *provpkg.Lease[string]) ([][]float64, provpkg.CallResult) {
 		return e.call(ctx, lease, inputs)
 	})

@@ -3,10 +3,14 @@
 package embedding
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
+
+	"github.com/cenkalti/backoff/v4"
 
 	provpkg "github.com/vmontagh/go-llm-pipeline/pkg/provider"
 )
@@ -19,6 +23,11 @@ const (
 	// DefaultQuotaCooldown parks a key whose quota is used up. It matches the
 	// TierLongTransientBounded cooldown in policy.DefaultRetryPolicy.
 	DefaultQuotaCooldown = time.Hour
+)
+
+const (
+	backoffMultiplier = 2
+	noBackoffCap      = time.Duration(math.MaxInt64)
 )
 
 // Validate returns every problem with model and inputs, joined.
@@ -68,21 +77,22 @@ type Classifier interface {
 // OutcomeTerminal.
 type Attempt func(ctx context.Context, lease *provpkg.Lease[string]) ([][]float64, provpkg.CallResult)
 
-// Retrier runs an Attempt until it succeeds, fails terminally, or uses up
-// MaxRetries retries. A rate-limited key is put in cooldown, so the next
-// attempt uses another key when the pool has one.
+// Retrier runs an Attempt with github.com/cenkalti/backoff until it
+// succeeds, fails terminally, or uses up MaxRetries retries. It adds what the
+// library cannot know: each attempt leases a key, a rate-limited key cools
+// down so the next attempt uses another key, and a server's Retry-After
+// stretches the wait.
 type Retrier struct {
-	Keys        *provpkg.KeyPool[string]
-	Classifier  Classifier
-	MaxRetries  int
+	Keys       *provpkg.KeyPool[string]
+	Classifier Classifier
+	MaxRetries int
+	// BaseBackoff is the first wait between attempts; each later wait
+	// doubles. MaxBackoff caps it; zero means no cap. A longer Retry-After on
+	// a server error still wins.
 	BaseBackoff time.Duration
-	// MaxBackoff caps the growing backoff; zero means no cap. A longer
-	// Retry-After on a server error still wins.
-	MaxBackoff time.Duration
+	MaxBackoff  time.Duration
 	// QuotaCooldown parks a key whose quota is used up.
 	QuotaCooldown time.Duration
-	// Sleep waits for d or until ctx is done.
-	Sleep func(ctx context.Context, d time.Duration) error
 }
 
 // outcome is the result of one attempt.
@@ -96,55 +106,88 @@ type outcome struct {
 
 // Do runs attempt and checks that it returns wantN embeddings.
 func (r *Retrier) Do(ctx context.Context, wantN int, attempt Attempt) ([][]float64, error) {
-	var lastErr error
-	backoff := r.BaseBackoff
-	for i := 0; i <= r.MaxRetries; i++ {
-		if i > 0 {
-			if err := r.Sleep(ctx, backoff); err != nil {
-				return nil, fmt.Errorf("waiting to retry: %w", errors.Join(err, lastErr))
-			}
-			backoff *= 2
-			if r.MaxBackoff > 0 {
-				backoff = min(backoff, r.MaxBackoff)
-			}
-		}
-		lease, err := r.acquire(ctx, lastErr)
+	waits := r.waits()
+	attempts := 0
+	embs, err := backoff.RetryWithData(func() ([][]float64, error) {
+		lease, err := acquire(ctx, r.Keys)
 		if err != nil {
-			return nil, err
+			return nil, backoff.Permanent(err)
 		}
-		o := r.try(ctx, lease, i, backoff, attempt)
-		if !o.retry {
-			if o.err != nil {
-				return nil, o.err
-			}
-			return Check(o.embeddings, wantN)
+		o := r.try(ctx, lease, attempts, waits.next, attempt)
+		attempts++
+		if o.retry {
+			waits.retryAfter = o.wait
+			return nil, o.err
 		}
-		lastErr = o.err
-		backoff = max(backoff, o.wait)
+		if o.err != nil {
+			return nil, backoff.Permanent(o.err)
+		}
+		return o.embeddings, nil
+	}, backoff.WithContext(backoff.WithMaxRetries(waits, uint64(max(r.MaxRetries, 0))), ctx))
+	if err != nil {
+		return nil, fmt.Errorf("after %d attempts: %w", attempts, err)
 	}
-	return nil, fmt.Errorf("retry budget exhausted after %d attempts: %w", r.MaxRetries+1, lastErr)
+	embs, err = Check(embs, wantN)
+	if err != nil {
+		return nil, fmt.Errorf("checking response: %w", err)
+	}
+	return embs, nil
+}
+
+// waits returns the library's exponential backoff, without jitter so tests
+// can predict it.
+func (r *Retrier) waits() *stretchedBackOff {
+	return &stretchedBackOff{exp: backoff.NewExponentialBackOff(
+		backoff.WithInitialInterval(r.BaseBackoff),
+		backoff.WithMultiplier(backoffMultiplier),
+		backoff.WithRandomizationFactor(0),
+		backoff.WithMaxInterval(cmp.Or(r.MaxBackoff, noBackoffCap)),
+		backoff.WithMaxElapsedTime(0),
+	)}
+}
+
+// stretchedBackOff is an exponential backoff whose next wait a server's
+// Retry-After can stretch. next is known before the attempt, so a
+// rate-limited key cools down for exactly the coming wait.
+type stretchedBackOff struct {
+	exp        *backoff.ExponentialBackOff
+	next       time.Duration
+	retryAfter time.Duration
+}
+
+// Reset implements backoff.BackOff.
+func (b *stretchedBackOff) Reset() {
+	b.exp.Reset()
+	b.next, b.retryAfter = b.exp.NextBackOff(), 0
+}
+
+// NextBackOff implements backoff.BackOff.
+func (b *stretchedBackOff) NextBackOff() time.Duration {
+	wait := max(b.next, b.retryAfter)
+	b.next, b.retryAfter = b.exp.NextBackOff(), 0
+	return wait
 }
 
 // acquire leases a key. Waiting for a cooling key does not use up a retry,
 // because no request is sent.
-func (r *Retrier) acquire(ctx context.Context, lastErr error) (*provpkg.Lease[string], error) {
+func acquire(ctx context.Context, keys *provpkg.KeyPool[string]) (*provpkg.Lease[string], error) {
 	for {
-		lease, err := r.Keys.Acquire(ctx)
+		lease, err := keys.Acquire(ctx)
 		if !errors.Is(err, provpkg.ErrAllKeysCoolingDown) {
 			if err != nil {
-				return nil, fmt.Errorf("acquiring key: %w", errors.Join(err, lastErr))
+				return nil, fmt.Errorf("acquiring key: %w", err)
 			}
 			return lease, nil
 		}
-		if err := r.Sleep(ctx, r.Keys.MinCooldown()); err != nil {
-			return nil, fmt.Errorf("waiting for a key: %w", errors.Join(err, lastErr))
+		if err := SleepContext(ctx, keys.MinCooldown()); err != nil {
+			return nil, fmt.Errorf("waiting for a key: %w", err)
 		}
 	}
 }
 
-// try sends one request with lease and settles the lease. backoff is the
+// try sends one request with lease and settles the lease. cooldown is the
 // key cooldown after a rate limit without a longer Retry-After.
-func (r *Retrier) try(ctx context.Context, lease *provpkg.Lease[string], attemptIdx int, backoff time.Duration, attempt Attempt) outcome {
+func (r *Retrier) try(ctx context.Context, lease *provpkg.Lease[string], attemptIdx int, cooldown time.Duration, attempt Attempt) outcome {
 	embeddings, res := attempt(ctx, lease)
 	if res.Outcome == provpkg.OutcomeSuccess {
 		lease.Release()
@@ -177,7 +220,7 @@ func (r *Retrier) try(ctx context.Context, lease *provpkg.Lease[string], attempt
 		return outcome{err: err, retry: r.Keys.Available() > 0}
 	default:
 		// Retry-After cools only this key; another key can be used at once.
-		lease.MarkCooldown(provpkg.TierPolicy{Cooldown: backoff, HonorRetryAfter: true}, res.RetryAfter)
+		lease.MarkCooldown(provpkg.TierPolicy{Cooldown: cooldown, HonorRetryAfter: true}, res.RetryAfter)
 		return outcome{err: err, retry: true}
 	}
 }
