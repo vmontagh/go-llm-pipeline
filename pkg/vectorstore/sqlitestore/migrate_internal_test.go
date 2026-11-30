@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -23,7 +24,11 @@ import (
 
 // errStepMustNotRun is returned by a migration step that must never execute, so
 // applyMigration skipping the step is observable as a nil (not this) error.
-var errStepMustNotRun = errors.New("step must not run")
+var (
+	errStepMustNotRun = errors.New("step must not run")
+	errFakeBusy       = errors.New("fake busy")
+	errFakeOther      = errors.New("fake other")
+)
 
 const (
 	// permOwnerOnlyDir is a directory readable, writable, and executable only by
@@ -788,30 +793,53 @@ func TestOpenRejectsConflictingLegacyTables(t *testing.T) {
 	}
 }
 
-func TestPingRetryBackoff(t *testing.T) {
+// TestRetryWhile runs in a synctest bubble, so its waits use fake time.
+func TestRetryWhile(t *testing.T) {
 	t.Parallel()
+	type result struct {
+		calls int
+		wait  time.Duration
+		err   error
+	}
 	tests := []struct {
-		name      string
-		remaining time.Duration
-		wantDelay time.Duration
-		wantRetry bool
+		name string
+		// errs are the op results in order; the last one repeats.
+		errs   []error
+		limit  time.Duration
+		cancel bool
+		want   result
 	}{
-		{name: "deadline passed", remaining: -time.Millisecond, wantRetry: false},
-		{name: "deadline reached", remaining: 0, wantRetry: false},
-		{name: "less than delay is capped", remaining: time.Millisecond, wantDelay: time.Millisecond, wantRetry: true},
-		{name: "equal to delay", remaining: pingRetryDelay, wantDelay: pingRetryDelay, wantRetry: true},
-		{name: "more than delay uses delay", remaining: 10 * pingRetryDelay, wantDelay: pingRetryDelay, wantRetry: true},
+		{name: "succeeds_first", errs: []error{nil}, limit: time.Second, want: result{calls: 1}},
+		{name: "busy_then_ok", errs: []error{errFakeBusy, errFakeBusy, nil}, limit: time.Second, want: result{calls: 3, wait: 2 * pingRetryDelay}},
+		{name: "other_error_not_retried", errs: []error{errFakeOther}, limit: time.Second, want: result{calls: 1, err: errFakeOther}},
+		{name: "busy_until_limit", errs: []error{errFakeBusy}, limit: 2*pingRetryDelay + pingRetryDelay/2, want: result{calls: 3, wait: 2 * pingRetryDelay, err: errFakeBusy}},
+		{name: "no_limit_tries_once", errs: []error{errFakeBusy}, want: result{calls: 1, err: errFakeBusy}},
+		{name: "canceled_context", errs: []error{errFakeBusy}, limit: time.Second, cancel: true, want: result{calls: 1, err: context.Canceled}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			gotDelay, gotRetry := pingRetryBackoff(tt.remaining)
-			if diff := cmp.Diff(tt.wantDelay, gotDelay); diff != "" {
-				t.Errorf("pingRetryBackoff(%v) delay mismatch (-want +got):\n%s", tt.remaining, diff)
-			}
-			if diff := cmp.Diff(tt.wantRetry, gotRetry); diff != "" {
-				t.Errorf("pingRetryBackoff(%v) retry mismatch (-want +got):\n%s", tt.remaining, diff)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.cancel {
+					cancel()
+				}
+				var got result
+				op := func(context.Context) error {
+					err := tt.errs[min(got.calls, len(tt.errs)-1)]
+					got.calls++
+					return err
+				}
+				start := time.Now()
+
+				got.err = retryWhile(ctx, op, func(err error) bool { return errors.Is(err, errFakeBusy) }, tt.limit)
+
+				got.wait = time.Since(start)
+				if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(result{}), cmpopts.EquateErrors()); diff != "" {
+					t.Errorf("retryWhile(limit=%v) mismatch (-want +got):\n%s", tt.limit, diff)
+				}
+			})
 		})
 	}
 }
