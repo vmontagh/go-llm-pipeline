@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // exportVersion identifies the WriteTo encoding; ReadFrom rejects any other.
@@ -20,14 +21,20 @@ type exportFile struct {
 type exportItem struct {
 	ID       string            `json:"id"`
 	Vector   Vector            `json:"vector"`
-	Metadata map[string]string `json:"metadata,omitempty"`
+	Metadata map[string]string `json:"metadata,omitzero"`
 }
 
 // WriteTo writes the store's dimension and items to w as versioned JSON. Items
 // are ordered by ID, so stores with equal contents write identical bytes. It
-// implements [io.WriterTo]; read the data back with ReadFrom.
+// implements [io.WriterTo]; read the data back with ReadFrom. It returns
+// ErrInvalidUTF8 when an ID or metadata string is not valid UTF-8, because
+// JSON cannot hold those bytes and would silently replace them.
 func (s *MemoryStore) WriteTo(w io.Writer) (int64, error) {
-	data, err := json.Marshal(s.export())
+	f, err := s.export()
+	if err != nil {
+		return 0, fmt.Errorf("exporting store: %w", err)
+	}
+	data, err := json.Marshal(f)
 	if err != nil {
 		return 0, fmt.Errorf("exporting store: %w", err)
 	}
@@ -40,15 +47,32 @@ func (s *MemoryStore) WriteTo(w io.Writer) (int64, error) {
 
 // export copies the store under the read lock. Stored slices and maps are never
 // mutated in place, so sharing them with the encoder is safe.
-func (s *MemoryStore) export() exportFile {
+func (s *MemoryStore) export() (exportFile, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	items := make([]exportItem, 0, len(s.items))
 	for _, e := range s.items {
+		if err := checkUTF8(e.item); err != nil {
+			return exportFile{}, err
+		}
 		items = append(items, exportItem(e.item))
 	}
 	slices.SortFunc(items, func(a, b exportItem) int { return strings.Compare(a.ID, b.ID) })
-	return exportFile{Version: exportVersion, Dimension: s.dim, Items: items}
+	return exportFile{Version: exportVersion, Dimension: s.dim, Items: items}, nil
+}
+
+// checkUTF8 returns ErrInvalidUTF8 when the item's ID or metadata is not valid
+// UTF-8.
+func checkUTF8(it Item) error {
+	if !utf8.ValidString(it.ID) {
+		return fmt.Errorf("item %q: %w: id", it.ID, ErrInvalidUTF8)
+	}
+	for k, v := range it.Metadata {
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return fmt.Errorf("item %q: %w: metadata %q", it.ID, ErrInvalidUTF8, k)
+		}
+	}
+	return nil
 }
 
 // ReadFrom reads r to EOF and replaces the store's contents with data written

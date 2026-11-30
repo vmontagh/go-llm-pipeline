@@ -54,6 +54,9 @@ var (
 	// ErrUnsupportedVersion is returned by [MemoryStore.ReadFrom] when the
 	// input was written in an encoding version it does not read.
 	ErrUnsupportedVersion = errors.New("unsupported version")
+	// ErrInvalidUTF8 is returned by MemoryStore.WriteTo when an ID or metadata
+	// string is not valid UTF-8 and so cannot be saved exactly.
+	ErrInvalidUTF8 = errors.New("invalid utf-8")
 )
 
 // Vector is an embedding vector. Callers pass raw vectors; stores and helpers

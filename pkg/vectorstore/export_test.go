@@ -27,6 +27,9 @@ const (
 	exportSeed   = `{"version":1,"dimension":2,"items":[{"id":"seed","vector":[0,1]}]}`
 	exportTwo    = `{"version":1,"dimension":2,"items":[{"id":"a","vector":[1,0.5],"metadata":{"k1":"v1","k2":"v2"}},{"id":"b","vector":[0,1]}]}`
 	exportPinned = `{"version":1,"dimension":3,"items":[]}`
+	// exportEmptyMetadata keeps an empty map apart from nil metadata.
+	exportEmptyMetadata = `{"version":1,"dimension":2,"items":[{"id":"e","vector":[1,0],"metadata":{}}]}`
+	invalidUTF8         = "\xff"
 )
 
 type failingWriter struct{}
@@ -66,6 +69,10 @@ func TestMemoryStoreWriteTo(t *testing.T) {
 		{name: "items_sorted_by_id", seed: []vectorstore.Item{b, a}, want: result{Out: exportTwo, N: int64(len(exportTwo))}},
 		{name: "dimension_kept_after_deleting_every_item", seed: []vectorstore.Item{pinned}, delete: pinned.ID, want: result{Out: exportPinned, N: int64(len(exportPinned))}},
 		{name: "write_error", seed: []vectorstore.Item{a}, w: failingWriter{}, want: result{Err: errWrite}},
+		{name: "empty_metadata_kept", seed: []vectorstore.Item{{ID: "e", Vector: vectorstore.Vector{1, 0}, Metadata: map[string]string{}}}, want: result{Out: exportEmptyMetadata, N: int64(len(exportEmptyMetadata))}},
+		{name: "invalid_utf8_id", seed: []vectorstore.Item{{ID: invalidUTF8, Vector: vectorstore.Vector{1, 0}}}, want: result{Err: vectorstore.ErrInvalidUTF8}},
+		{name: "invalid_utf8_metadata_key", seed: []vectorstore.Item{{ID: "a", Vector: vectorstore.Vector{1, 0}, Metadata: map[string]string{invalidUTF8: "v"}}}, want: result{Err: vectorstore.ErrInvalidUTF8}},
+		{name: "invalid_utf8_metadata_value", seed: []vectorstore.Item{{ID: "a", Vector: vectorstore.Vector{1, 0}, Metadata: map[string]string{"k": invalidUTF8}}}, want: result{Err: vectorstore.ErrInvalidUTF8}},
 	}
 
 	for _, tc := range tests {
@@ -106,6 +113,7 @@ func TestMemoryStoreReadFrom(t *testing.T) {
 		wantErr error
 	}{
 		{name: "replaces_contents", r: strings.NewReader(exportTwo), want: exportTwo},
+		{name: "empty_metadata_kept", r: strings.NewReader(exportEmptyMetadata), want: exportEmptyMetadata},
 		{name: "empty_items_keep_the_dimension", r: strings.NewReader(exportPinned), want: exportPinned},
 		{name: "read_error", r: iotest.ErrReader(errRead), want: exportSeed, wantErr: errRead},
 		{name: "unsupported_version", r: strings.NewReader(`{"version":2,"dimension":2,"items":[]}`), want: exportSeed, wantErr: vectorstore.ErrUnsupportedVersion},
