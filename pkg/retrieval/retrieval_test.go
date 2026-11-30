@@ -169,11 +169,38 @@ func TestRetrieve(t *testing.T) {
 			name: "concurrentBatches",
 			setup: setup{
 				docs:     []retrieval.Doc{apple, banana, cherry},
-				opts:     []retrieval.Option{retrieval.WithBatchSize(1), retrieval.WithConcurrency(3)},
+				opts:     []retrieval.Option{retrieval.WithBatchSize(1), retrieval.WithConcurrency(2)},
 				embedder: &fakeEmbedder{delay: embedDelay},
 			},
 			k:    1,
-			want: retrieveResult{Hits: []retrieval.Hit{{Doc: apple, Score: 1}}, EmbedCalls: 4, MaxInFlight: 3},
+			want: retrieveResult{Hits: []retrieval.Hit{{Doc: apple, Score: 1}}, EmbedCalls: 4, MaxInFlight: 2},
+		},
+		{
+			name: "repeatedIDLastWins",
+			setup: setup{
+				docs:     []retrieval.Doc{{ID: "x", Text: "cherry"}, {ID: "x", Text: "apple"}},
+				opts:     []retrieval.Option{retrieval.WithBatchSize(1), retrieval.WithConcurrency(2)},
+				embedder: &fakeEmbedder{delay: embedDelay},
+			},
+			k:    1,
+			want: retrieveResult{Hits: []retrieval.Hit{{Doc: retrieval.Doc{ID: "x", Text: "apple"}, Score: 1}}, EmbedCalls: 2, MaxInFlight: 1},
+		},
+		{
+			name: "stopsAfterFailedBatch",
+			setup: setup{
+				docs:     []retrieval.Doc{apple, banana, cherry},
+				opts:     []retrieval.Option{retrieval.WithBatchSize(1)},
+				embedder: &fakeEmbedder{err: errEmbed},
+			},
+			k:       1,
+			want:    retrieveResult{EmbedCalls: 1, MaxInFlight: 1},
+			wantErr: errEmbed,
+		},
+		{
+			name:  "nilOptionIgnored",
+			setup: setup{docs: []retrieval.Doc{apple}, opts: []retrieval.Option{nil}},
+			k:     1,
+			want:  retrieveResult{Hits: []retrieval.Hit{{Doc: apple, Score: 1}}, EmbedCalls: 2, MaxInFlight: 1},
 		},
 		{
 			name:    "reservedKey",
@@ -185,18 +212,21 @@ func TestRetrieve(t *testing.T) {
 			name:    "embedError",
 			setup:   setup{docs: []retrieval.Doc{apple}, embedder: &fakeEmbedder{err: errEmbed}},
 			k:       1,
+			want:    retrieveResult{EmbedCalls: 1, MaxInFlight: 1},
 			wantErr: errEmbed,
 		},
 		{
 			name:    "wrongVectorCount",
 			setup:   setup{docs: []retrieval.Doc{apple}, embedder: &fakeEmbedder{wrongCount: true}},
 			k:       1,
+			want:    retrieveResult{EmbedCalls: 1, MaxInFlight: 1},
 			wantErr: retrieval.ErrEmbeddingCount,
 		},
 		{
 			name:    "addError",
 			setup:   setup{docs: []retrieval.Doc{apple}, addErr: errAdd},
 			k:       1,
+			want:    retrieveResult{EmbedCalls: 1, MaxInFlight: 1},
 			wantErr: errAdd,
 		},
 		{
@@ -236,10 +266,9 @@ func runRetrieve(t *testing.T, s setup, k int, filter []vectorstore.NearestOptio
 	var err error
 	synctest.Test(t, func(t *testing.T) {
 		r, e, indexErr := newRetriever(t, s)
-		if err = indexErr; err != nil {
-			return
+		if err = indexErr; err == nil {
+			got.Hits, err = r.Retrieve(t.Context(), query, k, filter...)
 		}
-		got.Hits, err = r.Retrieve(t.Context(), query, k, filter...)
 		got.EmbedCalls = e.calls.Load()
 		got.MaxInFlight = e.maxInFlight.Load()
 	})
@@ -284,7 +313,7 @@ func TestAugment(t *testing.T) {
 		{
 			name:  "nearestFilter",
 			setup: setup{docs: []retrieval.Doc{apple, banana, cherry}},
-			opts:  []retrieval.AugmentOption{retrieval.WithNearest(vectorstore.WithMetadata(map[string]string{"kind": "fruit"}))},
+			opts:  []retrieval.AugmentOption{nil, retrieval.WithNearest(vectorstore.WithMetadata(map[string]string{"kind": "fruit"}))},
 			want:  "Q: query\n- a apple\n",
 		},
 		{

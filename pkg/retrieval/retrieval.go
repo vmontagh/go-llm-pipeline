@@ -136,13 +136,16 @@ func New(embedder Embedder, store Store, opts ...Option) *Retriever {
 		concurrency: defaultConcurrency,
 	}
 	for _, opt := range opts {
-		opt(r)
+		if opt != nil {
+			opt(r)
+		}
 	}
 	return r
 }
 
-// Index embeds docs in batches and adds them to the store. It stops at the
-// first failing batch; batches already added stay in the store.
+// Index embeds docs in batches and adds them to the store. When an ID repeats,
+// the last doc with that ID wins. It stops at the first failing batch; batches
+// already added stay in the store.
 func (r *Retriever) Index(ctx context.Context, docs []Doc) error {
 	for _, d := range docs {
 		if _, ok := d.Metadata[TextKey]; ok {
@@ -151,13 +154,38 @@ func (r *Retriever) Index(ctx context.Context, docs []Doc) error {
 	}
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(r.concurrency)
-	for batch := range slices.Chunk(docs, r.batchSize) {
-		g.Go(func() error { return r.indexBatch(ctx, batch) })
+	for batch := range slices.Chunk(lastByID(docs), r.batchSize) {
+		g.Go(func() error {
+			// A batch may start after another failed and canceled ctx.
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("indexing batch starting at %q: %w", batch[0].ID, err)
+			}
+			return r.indexBatch(ctx, batch)
+		})
 	}
 	if err := g.Wait(); err != nil {
 		return fmt.Errorf("indexing documents: %w", err)
 	}
 	return nil
+}
+
+// lastByID keeps only the last doc for each ID, so concurrent batches cannot
+// race to decide which version is stored.
+func lastByID(docs []Doc) []Doc {
+	last := make(map[string]int, len(docs))
+	for i, d := range docs {
+		last[d.ID] = i
+	}
+	if len(last) == len(docs) {
+		return docs
+	}
+	kept := make([]Doc, 0, len(last))
+	for i, d := range docs {
+		if last[d.ID] == i {
+			kept = append(kept, d)
+		}
+	}
+	return kept
 }
 
 func (r *Retriever) indexBatch(ctx context.Context, docs []Doc) error {
@@ -240,7 +268,9 @@ func WithNearest(opts ...vectorstore.NearestOption) AugmentOption {
 func (r *Retriever) Augment(ctx context.Context, tmpl Template, query string, k int, opts ...AugmentOption) (string, error) {
 	var cfg augmentConfig
 	for _, opt := range opts {
-		opt(&cfg)
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	hits, err := r.Retrieve(ctx, query, k, cfg.nearest...)
 	if err != nil {
