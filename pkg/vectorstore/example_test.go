@@ -60,7 +60,7 @@ func ExampleFindDuplicates() {
 // sqlitestore.Store without the library exporting an interface.
 type index interface {
 	AddBatch(ctx context.Context, items []vectorstore.Item) error
-	Nearest(ctx context.Context, vector vectorstore.Vector, limit int) ([]vectorstore.Neighbor, error)
+	Nearest(ctx context.Context, vector vectorstore.Vector, limit int, opts ...vectorstore.NearestOption) ([]vectorstore.Neighbor, error)
 }
 
 // closest indexes items in idx and returns the ID of the item nearest query.
