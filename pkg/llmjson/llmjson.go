@@ -95,7 +95,7 @@ func Objects(text string) []string {
 			break
 		}
 		start := i + n
-		if strings.Count(text[i:start], codeFence)%2 == 1 {
+		if fenceLines(text, i, start)%2 == 1 {
 			inFence = !inFence
 		}
 		p := &parser{in: text, end: len(text), pos: start, inFence: inFence}
@@ -104,20 +104,45 @@ func Objects(text string) []string {
 			i = p.pos
 			continue
 		}
-		i = nextFenceLine(text, start)
+		i = nextFenceLine(text, start, len(text))
 	}
 	return objs
 }
 
-// nextFenceLine returns where the first line after from that starts with a
-// code fence begins, or len(text) if there is none.
-func nextFenceLine(text string, from int) int {
-	for i := from; i < len(text); i++ {
+// nextFenceLine returns where the first line in text[from:to] that starts
+// with a code fence begins, or to if there is none.
+func nextFenceLine(text string, from, to int) int {
+	for i := from; i < to; i++ {
 		if isLineBreak(text[i]) && fenceLine(text[i:]) {
 			return i + 1
 		}
 	}
-	return len(text)
+	return to
+}
+
+// fenceLines counts the code fences that start a line in text[from:to].
+func fenceLines(text string, from, to int) int {
+	count := 0
+	for i := from; ; i += len(codeFence) {
+		n := strings.Index(text[i:to], codeFence)
+		if n < 0 {
+			return count
+		}
+		i += n
+		if isFenceAt(text, i) {
+			count++
+		}
+	}
+}
+
+// isFenceAt reports whether a code fence starts at text[i] and only
+// indentation comes before it on its line. Backticks elsewhere are text.
+func isFenceAt(text string, i int) bool {
+	if !strings.HasPrefix(text[i:], codeFence) {
+		return false
+	}
+	before := strings.TrimRight(text[:i], indentChars)
+	return before == "" || isLineBreak(before[len(before)-1])
 }
 
 // fenceLine reports whether s, which starts with a line break, continues with
@@ -174,7 +199,7 @@ func (p *parser) skipSpace() {
 	for !p.eof() {
 		rest := p.rest()
 		switch {
-		case strings.HasPrefix(rest, codeFence):
+		case isFenceAt(p.in, p.pos):
 			p.end = p.pos
 		case strings.HasPrefix(rest, lineComment):
 			p.pos += lineEnd(rest)
@@ -188,14 +213,15 @@ func (p *parser) skipSpace() {
 	}
 }
 
+// skipBlockComment skips a block comment. One left open stops at the next
+// code fence line, which then ends the input, or else at the end of input.
 func (p *parser) skipBlockComment() {
-	body := p.rest()[len(blockCommentStart):]
-	n := strings.Index(body, blockCommentEnd)
-	if n < 0 {
-		p.pos = p.end
-		return
+	bodyStart := p.pos + len(blockCommentStart)
+	end := p.end
+	if n := strings.Index(p.in[bodyStart:p.end], blockCommentEnd); n >= 0 {
+		end = bodyStart + n + len(blockCommentEnd)
 	}
-	p.pos += len(blockCommentStart) + n + len(blockCommentEnd)
+	p.pos = nextFenceLine(p.in, p.pos, end)
 }
 
 // lineEnd returns the index of the first line break in s, or len(s).
