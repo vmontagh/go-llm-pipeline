@@ -163,12 +163,36 @@ func (s *MemoryStore) Get(ctx context.Context, id string) (Item, bool, error) {
 // similarity, breaking ties by ascending Item.ID. Returned items are deep
 // copies. It returns ErrInvalidLimit when limit is not positive.
 func (s *MemoryStore) Nearest(ctx context.Context, vector Vector, limit int) ([]Neighbor, error) {
-	return s.NearestMatching(ctx, vector, limit, nil)
+	return s.nearest(ctx, vector, limit)
 }
 
 // NearestMatching is like Nearest but considers only items whose metadata
 // matches filter (see Item.HasMetadata), so limit counts matching items only.
 func (s *MemoryStore) NearestMatching(ctx context.Context, vector Vector, limit int, filter map[string]string) ([]Neighbor, error) {
+	return s.nearest(ctx, vector, limit, withFilter(filter))
+}
+
+// scanOption narrows which stored items a nearest-neighbor scan scores.
+type scanOption func(*scanConfig)
+
+type scanConfig struct {
+	filter map[string]string
+}
+
+// withFilter scores only items whose metadata matches filter.
+func withFilter(filter map[string]string) scanOption {
+	return func(c *scanConfig) { c.filter = filter }
+}
+
+func newScanConfig(opts []scanOption) scanConfig {
+	var c scanConfig
+	for _, opt := range opts {
+		opt(&c)
+	}
+	return c
+}
+
+func (s *MemoryStore) nearest(ctx context.Context, vector Vector, limit int, opts ...scanOption) ([]Neighbor, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("querying nearest: %w", err)
 	}
@@ -180,7 +204,7 @@ func (s *MemoryStore) NearestMatching(ctx context.Context, vector Vector, limit 
 		return nil, fmt.Errorf("querying nearest: %w", err)
 	}
 
-	neighbors, err := s.snapshot(ctx, query, len(vector), filter)
+	neighbors, err := s.snapshot(ctx, query, len(vector), opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -199,12 +223,13 @@ func (s *MemoryStore) NearestMatching(ctx context.Context, vector Vector, limit 
 	return neighbors, nil
 }
 
-// snapshot scores every stored item matching filter against the normalized
+// snapshot scores every stored item selected by opts against the normalized
 // query under the read lock and returns freshly copied neighbors. It enforces the store's dimension
 // and honors cancellation, including on an empty store where the scan loop would
 // otherwise never run. Sorting is deliberately left to the caller so it happens
 // after the lock is released.
-func (s *MemoryStore) snapshot(ctx context.Context, query Vector, dim int, filter map[string]string) ([]Neighbor, error) {
+func (s *MemoryStore) snapshot(ctx context.Context, query Vector, dim int, opts ...scanOption) ([]Neighbor, error) {
+	cfg := newScanConfig(opts)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
@@ -219,7 +244,7 @@ func (s *MemoryStore) snapshot(ctx context.Context, query Vector, dim int, filte
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("querying nearest: scan cancelled: %w", err)
 		}
-		if !e.item.HasMetadata(filter) {
+		if !e.item.HasMetadata(cfg.filter) {
 			continue
 		}
 		neighbors = append(neighbors, Neighbor{

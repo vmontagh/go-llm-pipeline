@@ -511,7 +511,7 @@ func TestScanItemsCanceledMidScan(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 
-	got, err := scanItems(ctx, cancelAfterQuery{q: s.db, cancel: cancel}, vectorstore.Vector{1, 0}, nil)
+	got, err := scanItems(ctx, cancelAfterQuery{q: s.db, cancel: cancel}, vectorstore.Vector{1, 0})
 
 	if diff := cmp.Diff(context.Canceled, err, cmpopts.EquateErrors()); diff != "" {
 		t.Errorf("scanItems() error mismatch (-want +got):\n%s", diff)

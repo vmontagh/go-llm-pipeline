@@ -805,13 +805,37 @@ func readDimension(ctx context.Context, r dimensionReader) (dim int, ok bool, er
 // decodes and therefore independent copies. It returns [vectorstore.ErrInvalidLimit]
 // when limit is not positive.
 func (s *Store) Nearest(ctx context.Context, vector vectorstore.Vector, limit int) ([]vectorstore.Neighbor, error) {
-	return s.NearestMatching(ctx, vector, limit, nil)
+	return s.nearest(ctx, vector, limit)
 }
 
 // NearestMatching is like Nearest but considers only items whose metadata
 // matches filter (see [vectorstore.Item.HasMetadata]), so limit counts matching
 // items only.
-func (s *Store) NearestMatching(ctx context.Context, vector vectorstore.Vector, limit int, filter map[string]string) (neighbors []vectorstore.Neighbor, err error) {
+func (s *Store) NearestMatching(ctx context.Context, vector vectorstore.Vector, limit int, filter map[string]string) ([]vectorstore.Neighbor, error) {
+	return s.nearest(ctx, vector, limit, withFilter(filter))
+}
+
+// scanOption narrows which stored items a nearest-neighbor scan scores.
+type scanOption func(*scanConfig)
+
+type scanConfig struct {
+	filter map[string]string
+}
+
+// withFilter scores only items whose metadata matches filter.
+func withFilter(filter map[string]string) scanOption {
+	return func(c *scanConfig) { c.filter = filter }
+}
+
+func newScanConfig(opts []scanOption) scanConfig {
+	var c scanConfig
+	for _, opt := range opts {
+		opt(&c)
+	}
+	return c
+}
+
+func (s *Store) nearest(ctx context.Context, vector vectorstore.Vector, limit int, opts ...scanOption) (neighbors []vectorstore.Neighbor, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("querying nearest: %w", err)
 	}
@@ -849,7 +873,7 @@ func (s *Store) NearestMatching(ctx context.Context, vector vectorstore.Vector, 
 		return nil, fmt.Errorf("querying nearest: %w: got %d, want %d", vectorstore.ErrDimensionMismatch, len(vector), stored)
 	}
 
-	neighbors, err = scanItems(ctx, tx, normQuery, filter)
+	neighbors, err = scanItems(ctx, tx, normQuery, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -870,14 +894,15 @@ func (s *Store) NearestMatching(ctx context.Context, vector vectorstore.Vector, 
 	return neighbors, nil
 }
 
-// scanItems reads every stored item and scores those matching filter against
+// scanItems reads every stored item and scores those selected by opts against
 // the pre-normalized query.
 // It checks ctx in the loop so cancellation is honored even on an empty store.
 // Each stored vector is normalized once and scored via vectorstore.CosineUnit,
 // the unit-length fast path, so the query is not re-normalized per row. The
 // returned Item.Vector stays the raw decoded vector; only scoring uses the
 // normalized copy, so the stored form is never persisted normalized.
-func scanItems(ctx context.Context, q rowQuerier, normQuery vectorstore.Vector, filter map[string]string) (neighbors []vectorstore.Neighbor, err error) {
+func scanItems(ctx context.Context, q rowQuerier, normQuery vectorstore.Vector, opts ...scanOption) (neighbors []vectorstore.Neighbor, err error) {
+	cfg := newScanConfig(opts)
 	const query = `SELECT id, vector, metadata FROM items`
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
@@ -910,7 +935,7 @@ func scanItems(ctx context.Context, q rowQuerier, normQuery vectorstore.Vector, 
 		if err != nil {
 			return nil, fmt.Errorf("querying nearest: item %q: %w", id, err)
 		}
-		if !(vectorstore.Item{Metadata: meta}).HasMetadata(filter) {
+		if !(vectorstore.Item{Metadata: meta}).HasMetadata(cfg.filter) {
 			continue
 		}
 		nv, err := vectorstore.Normalize(vec)
