@@ -381,12 +381,26 @@ func (p *parser) escape(quote byte) bool {
 	case e == singleQuote && quote == singleQuote:
 		p.pos += escapeLen
 		p.out = append(p.out, singleQuote)
-	case e == unicodeEscape && !isHex(rest[escapeLen:min(len(rest), unicodeEscapeLen)]):
-		p.keepBackslash()
-	case e == unicodeEscape && len(rest) < unicodeEscapeLen:
-		return false
 	case e == unicodeEscape:
+		return p.unicode(rest)
+	default:
+		p.keepBackslash()
+	}
+	return true
+}
+
+// unicode copies the \uXXXX escape at the start of rest. Hex digits cut off
+// by the end of the input or a closing fence line are a truncated escape, not
+// text, so it reports false for them.
+func (p *parser) unicode(rest string) bool {
+	hex := rest[escapeLen:min(len(rest), unicodeEscapeLen)]
+	n := hexPrefix(hex)
+	after := rest[escapeLen+n:]
+	switch {
+	case n == len(hex) && len(rest) >= unicodeEscapeLen:
 		p.emit(unicodeEscapeLen)
+	case after == "", p.inFence && isLineBreak(after[0]) && fenceLine(after):
+		return false
 	default:
 		p.keepBackslash()
 	}
@@ -497,11 +511,12 @@ func isLineBreak(c byte) bool { return oneOf(c, lineBreaks) }
 
 func isLetter(c byte) bool { return c < utf8.RuneSelf && unicode.IsLetter(rune(c)) }
 
-func isHex(s string) bool {
+// hexPrefix returns the length of the hex digits at the start of s.
+func hexPrefix(s string) int {
 	for i := range len(s) {
 		if !oneOf(s[i], hexDigits) {
-			return false
+			return i
 		}
 	}
-	return true
+	return len(s)
 }
