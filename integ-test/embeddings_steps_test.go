@@ -81,8 +81,11 @@ type embedWorld struct {
 	original []vectorstore.Item
 	// sqlite is the reopened persistent store, closed in the After hook.
 	sqlite *sqlitestore.Store
-	// retriever indexes into store for the retrieval scenarios.
+	// retriever indexes into store for the retrieval scenarios; hits and
+	// prompt hold the result of the scenario's When step.
 	retriever *retrieval.Retriever
+	hits      []retrieval.Hit
+	prompt    string
 	// model is the embedder's model; requests logs what the embedder sends.
 	model    string
 	requests *requestLog
@@ -112,9 +115,13 @@ func initializeScenario(t *testing.T, sc *godog.ScenarioContext) {
 		return w.iSaveToSQLiteAndReopen(ctx, t.TempDir())
 	})
 	sc.Step(`^the reopened store ranks neighbors of "([^"]*)" exactly like the memory store$`, w.reopenedStoreRanksLikeMemory)
-	sc.Step(`^I index the following documents for retrieval:$`, w.iIndexDocumentsForRetrieval)
-	sc.Step(`^retrieving (\d+) documents for "([^"]*)" returns exactly these ids:$`, w.retrievingReturns)
-	sc.Step(`^augmenting a prompt with (\d+) documents for "([^"]*)" renders:$`, w.augmentingRenders)
+	sc.Step(`^these documents were indexed for retrieval:$`, w.documentsWereIndexed)
+	sc.Step(`^only documents scoring at least ([0-9.]+) are kept$`, w.onlyDocumentsScoringAtLeastAreKept)
+	sc.Step(`^I retrieve (\d+) documents for "([^"]*)"$`, w.iRetrieve)
+	sc.Step(`^I augment a prompt with (\d+) documents for "([^"]*)"$`, w.iAugment)
+	sc.Step(`^the retrieved ids should be exactly:$`, w.retrievedIDsShouldBe)
+	sc.Step(`^no documents should be retrieved$`, w.noDocumentsShouldBeRetrieved)
+	sc.Step(`^the prompt should be:$`, w.promptShouldBe)
 }
 
 // reset clears per-scenario state and derives the cassette name from the
@@ -129,6 +136,8 @@ func (w *embedWorld) reset(scenario *godog.Scenario) {
 	w.original = nil
 	w.sqlite = nil
 	w.retriever = nil
+	w.hits = nil
+	w.prompt = ""
 	w.model = ""
 	w.requests = nil
 }
