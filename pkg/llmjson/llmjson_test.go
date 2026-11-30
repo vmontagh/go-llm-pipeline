@@ -31,6 +31,7 @@ func TestObjects(t *testing.T) {
 		{name: "missing_commas", in: `{"a":"x" "b":["y" 2 {}]}`, want: []string{`{"a":"x","b":["y",2,{}]}`}},
 		{name: "comments", in: "{\"a\":1, // one\n/* two */ \"b\":2}", want: []string{`{"a":1,"b":2}`}},
 		{name: "single_quotes", in: `{'a':'say "hi" isn\'t it'}`, want: []string{`{"a":"say \"hi\" isn't it"}`}},
+		{name: "line_comment_ends_at_a_carriage_return", in: "{\"a\":1,// note\r\"b\":2} {\"bad\":x,// }\r\"n\":{}} {\"c\":3}", want: []string{`{"a":1,"b":2}`, `{"c":3}`}},
 		{name: "python_literals", in: `{"a":True,"b":False,"c":None}`, want: []string{`{"a":true,"b":false,"c":null}`}},
 		{name: "plus_sign_number", in: `{"a":+5}`, want: []string{`{"a":5}`}},
 		{name: "valid_escapes_are_kept", in: `{"a":"\u00e9\n\"\\"}`, want: []string{`{"a":"\u00e9\n\"\\"}`}},

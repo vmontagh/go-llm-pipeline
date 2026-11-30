@@ -175,7 +175,7 @@ func (p *parser) skipSpace() {
 }
 
 func newlineOrEnd(s string) int {
-	if n := strings.IndexByte(s, '\n'); n >= 0 {
+	if n := strings.IndexAny(s, "\r\n"); n >= 0 {
 		return n
 	}
 	return len(s)
