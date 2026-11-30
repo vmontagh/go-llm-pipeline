@@ -793,50 +793,57 @@ func TestOpenRejectsConflictingLegacyTables(t *testing.T) {
 	}
 }
 
-// TestRetryWhile runs in a synctest bubble, so its waits use fake time.
+// retryResult is what one retryWhile call did.
+type retryResult struct {
+	Calls int
+	Wait  time.Duration
+	Err   error
+}
+
+// runRetryWhile calls retryWhile with an op that returns errs in turn, the
+// last one repeating. Call it inside a synctest bubble so waits are fake.
+func runRetryWhile(t *testing.T, errs []error, limit time.Duration, canceled bool) retryResult {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if canceled {
+		cancel()
+	}
+	var got retryResult
+	op := func(context.Context) error {
+		err := errs[min(got.Calls, len(errs)-1)]
+		got.Calls++
+		return err
+	}
+	isBusy := func(err error) bool { return errors.Is(err, errFakeBusy) }
+	start := time.Now()
+	got.Err = retryWhile(ctx, op, isBusy, limit)
+	got.Wait = time.Since(start)
+	return got
+}
+
 func TestRetryWhile(t *testing.T) {
 	t.Parallel()
-	type result struct {
-		calls int
-		wait  time.Duration
-		err   error
-	}
 	tests := []struct {
-		name string
-		// errs are the op results in order; the last one repeats.
+		name   string
 		errs   []error
 		limit  time.Duration
 		cancel bool
-		want   result
+		want   retryResult
 	}{
-		{name: "succeeds_first", errs: []error{nil}, limit: time.Second, want: result{calls: 1}},
-		{name: "busy_then_ok", errs: []error{errFakeBusy, errFakeBusy, nil}, limit: time.Second, want: result{calls: 3, wait: 2 * pingRetryDelay}},
-		{name: "other_error_not_retried", errs: []error{errFakeOther}, limit: time.Second, want: result{calls: 1, err: errFakeOther}},
-		{name: "busy_until_limit", errs: []error{errFakeBusy}, limit: 2*pingRetryDelay + pingRetryDelay/2, want: result{calls: 3, wait: 2 * pingRetryDelay, err: errFakeBusy}},
-		{name: "no_limit_tries_once", errs: []error{errFakeBusy}, want: result{calls: 1, err: errFakeBusy}},
-		{name: "canceled_context", errs: []error{errFakeBusy}, limit: time.Second, cancel: true, want: result{calls: 1, err: context.Canceled}},
+		{name: "succeeds_first", errs: []error{nil}, limit: time.Second, want: retryResult{Calls: 1}},
+		{name: "busy_then_ok", errs: []error{errFakeBusy, errFakeBusy, nil}, limit: time.Second, want: retryResult{Calls: 3, Wait: 2 * pingRetryDelay}},
+		{name: "other_error_not_retried", errs: []error{errFakeOther}, limit: time.Second, want: retryResult{Calls: 1, Err: errFakeOther}},
+		{name: "busy_until_limit", errs: []error{errFakeBusy}, limit: 2*pingRetryDelay + pingRetryDelay/2, want: retryResult{Calls: 3, Wait: 2 * pingRetryDelay, Err: errFakeBusy}},
+		{name: "no_limit_tries_once", errs: []error{errFakeBusy}, want: retryResult{Calls: 1, Err: errFakeBusy}},
+		{name: "canceled_context", errs: []error{errFakeBusy}, limit: time.Second, cancel: true, want: retryResult{Calls: 1, Err: context.Canceled}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				if tt.cancel {
-					cancel()
-				}
-				var got result
-				op := func(context.Context) error {
-					err := tt.errs[min(got.calls, len(tt.errs)-1)]
-					got.calls++
-					return err
-				}
-				start := time.Now()
-
-				got.err = retryWhile(ctx, op, func(err error) bool { return errors.Is(err, errFakeBusy) }, tt.limit)
-
-				got.wait = time.Since(start)
-				if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(result{}), cmpopts.EquateErrors()); diff != "" {
+				got := runRetryWhile(t, tt.errs, tt.limit, tt.cancel)
+				if diff := cmp.Diff(tt.want, got, cmpopts.EquateErrors()); diff != "" {
 					t.Errorf("retryWhile(limit=%v) mismatch (-want +got):\n%s", tt.limit, diff)
 				}
 			})
