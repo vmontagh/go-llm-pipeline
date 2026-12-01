@@ -21,6 +21,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"github.com/vmontagh/go-llm-pipeline/pkg/provider/ollama"
+	"github.com/vmontagh/go-llm-pipeline/pkg/retrieval"
 	"github.com/vmontagh/go-llm-pipeline/pkg/vcrtest"
 	"github.com/vmontagh/go-llm-pipeline/pkg/vectorstore"
 	"github.com/vmontagh/go-llm-pipeline/pkg/vectorstore/sqlitestore"
@@ -80,6 +81,14 @@ type embedWorld struct {
 	original []vectorstore.Item
 	// sqlite is the reopened persistent store, closed in the After hook.
 	sqlite *sqlitestore.Store
+	// retriever indexes into store for the retrieval scenarios; hits and
+	// prompt hold the result of the scenario's When step.
+	retriever *retrieval.Retriever
+	hits      []retrieval.Hit
+	prompt    string
+	// model is the embedder's model; requests logs what the embedder sends.
+	model    string
+	requests *requestLog
 }
 
 // initializeScenario registers the Before hook and step definitions. Steps get
@@ -106,6 +115,13 @@ func initializeScenario(t *testing.T, sc *godog.ScenarioContext) {
 		return w.iSaveToSQLiteAndReopen(ctx, t.TempDir())
 	})
 	sc.Step(`^the reopened store ranks neighbors of "([^"]*)" exactly like the memory store$`, w.reopenedStoreRanksLikeMemory)
+	sc.Step(`^these documents were indexed for retrieval:$`, w.documentsWereIndexed)
+	sc.Step(`^only documents scoring at least ([0-9.]+) are kept$`, w.onlyDocumentsScoringAtLeastAreKept)
+	sc.Step(`^I retrieve (\d+) documents for "([^"]*)"$`, w.iRetrieve)
+	sc.Step(`^I augment a prompt with (\d+) documents for "([^"]*)"$`, w.iAugment)
+	sc.Step(`^the retrieved ids should be exactly:$`, w.retrievedIDsShouldBe)
+	sc.Step(`^no documents should be retrieved$`, w.noDocumentsShouldBeRetrieved)
+	sc.Step(`^the prompt should be:$`, w.promptShouldBe)
 }
 
 // reset clears per-scenario state and derives the cassette name from the
@@ -119,6 +135,11 @@ func (w *embedWorld) reset(scenario *godog.Scenario) {
 	w.expected = make(map[string]vectorstore.Item)
 	w.original = nil
 	w.sqlite = nil
+	w.retriever = nil
+	w.hits = nil
+	w.prompt = ""
+	w.model = ""
+	w.requests = nil
 }
 
 // liveHost returns the Ollama endpoint for the live lane.
@@ -154,8 +175,12 @@ func (w *embedWorld) anOllamaEmbedderForModel(t *testing.T, model string) error 
 	if !isFakeMode {
 		host = liveHost()
 	}
+	client := vcrtest.Client(t, w.cassette)
+	w.requests = &requestLog{base: client.Transport}
+	client.Transport = w.requests
+	w.model = model
 	w.embedder = ollama.NewEmbedder(host, model,
-		ollama.WithHTTPClient(vcrtest.Client(t, w.cassette)),
+		ollama.WithHTTPClient(client),
 		ollama.WithHTTPClientTimeout(embedTimeout),
 	)
 	return nil
