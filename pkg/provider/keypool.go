@@ -38,8 +38,6 @@ type KeyPool[T any] struct {
 	mu    sync.Mutex
 	slots []*keySlot[T]
 	clock PoolClock
-	// released is closed and replaced on every slot release, waking Guard calls waiting for a key.
-	released chan struct{}
 }
 
 // NewKeyPool returns a pool over items. items is copied internally so
@@ -174,42 +172,31 @@ func (p *KeyPool[T]) minCooldownLocked(now time.Time) time.Duration {
 }
 
 // ensureReady moves l to a ready key if its key is cooling. When every key
-// is cooling it returns false, the wait until one is ready, and a channel
-// closed when a key is released sooner.
-func (l *Lease[T]) ensureReady() (time.Duration, <-chan struct{}, bool) {
+// is cooling it returns false and the wait until one is ready.
+func (l *Lease[T]) ensureReady() (time.Duration, bool) {
 	if l == nil || l.pool == nil || l.slot == nil || l.released {
-		return 0, nil, true
+		return 0, true
 	}
 	p := l.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.clock.Now()
 	if !l.slot.cooldownTo.After(now) {
-		return 0, nil, true
+		return 0, true
 	}
 	best := p.pickAvailableLocked(now)
 	if best == nil {
-		if p.released == nil {
-			p.released = make(chan struct{})
-		}
-		return p.minCooldownLocked(now), p.released, false
+		return p.minCooldownLocked(now), false
 	}
 	best.lastUsed = now
 	l.Value, l.Index, l.slot = best.value, best.idx, best
-	return 0, nil, true
+	return 0, true
 }
 
-// drop gives up an unused lease without touching its key's cooldown;
-// later Release and MarkCooldown calls are no-ops.
-func (l *Lease[T]) drop() {
-	if l != nil {
-		l.released = true
-	}
-}
-
-// Release marks the lease's slot as successfully used (no cooldown)
-// and frees it for future Acquire calls. Safe to call more than once;
-// subsequent calls are no-ops.
+// Release marks the lease's slot as successfully used. It keeps any cooldown
+// an overlapping lease set on the key, so one success cannot cut short
+// another request's rate limit. Safe to call more than once; subsequent
+// calls are no-ops.
 func (l *Lease[T]) Release() {
 	if l == nil || l.pool == nil || l.slot == nil || l.released {
 		return
@@ -220,8 +207,9 @@ func (l *Lease[T]) Release() {
 
 // MarkCooldown puts the lease's slot in cooldown for the duration
 // specified by the policy, with retryAfter optionally acting as a
-// floor when policy.HonorRetryAfter is true. Negative or zero
-// policy.Cooldown values release the slot immediately.
+// floor when policy.HonorRetryAfter is true. A longer cooldown already on
+// the key is kept. Negative or zero policy.Cooldown values only release
+// the slot.
 // Safe to call more than once; subsequent calls are no-ops.
 func (l *Lease[T]) MarkCooldown(policy TierPolicy, retryAfter time.Duration) {
 	if l == nil || l.pool == nil || l.slot == nil || l.released {
@@ -235,18 +223,14 @@ func (l *Lease[T]) MarkCooldown(policy TierPolicy, retryAfter time.Duration) {
 	l.pool.releaseSlot(l.slot, cd)
 }
 
-// releaseSlot is the single mutating helper used by every Lease.* call.
+// releaseSlot is the single mutating helper used by every Lease.* call. It
+// only ever extends the slot's cooldown, as leases on one key may overlap.
 func (p *KeyPool[T]) releaseSlot(s *keySlot[T], cooldown time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.clock.Now()
 	s.lastUsed = now
-	s.cooldownTo = time.Time{}
-	if cooldown > 0 {
-		s.cooldownTo = now.Add(cooldown)
-	}
-	if p.released != nil {
-		close(p.released)
-		p.released = nil
+	if until := now.Add(cooldown); cooldown > 0 && until.After(s.cooldownTo) {
+		s.cooldownTo = until
 	}
 }

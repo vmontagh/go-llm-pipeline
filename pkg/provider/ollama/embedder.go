@@ -12,6 +12,7 @@ import (
 
 	"github.com/vmontagh/go-llm-pipeline/pkg/httputil"
 	provpkg "github.com/vmontagh/go-llm-pipeline/pkg/provider"
+	"github.com/vmontagh/go-llm-pipeline/pkg/provider/internal/embedding"
 	"github.com/vmontagh/go-llm-pipeline/pkg/trace"
 )
 
@@ -24,19 +25,18 @@ const (
 	defaultEmbedMaxBackoff  = 5 * time.Second
 )
 
-// Sentinel errors returned by the Embedder. Callers use errors.Is to detect a
-// category without inspecting error text.
+// Sentinel errors returned by the Embedder. They are the shared provider
+// sentinels, so errors.Is works the same for every embedder.
 var (
 	// ErrEmptyInput is returned when an input string is empty or a batch has
 	// no inputs.
-	ErrEmptyInput = errors.New("empty input")
+	ErrEmptyInput = provpkg.ErrEmptyInput
 	// ErrEmptyModel is returned when the embedder was constructed without a
 	// model name.
-	ErrEmptyModel = errors.New("empty model")
+	ErrEmptyModel = provpkg.ErrEmptyModel
 	// ErrDimensionMismatch is returned when a batch response contains
-	// embeddings of differing lengths, which would make similarity scoring
-	// undefined downstream.
-	ErrDimensionMismatch = errors.New("dimension mismatch")
+	// embeddings of differing lengths.
+	ErrDimensionMismatch = provpkg.ErrDimensionMismatch
 )
 
 // embedRequest is the JSON body sent to Ollama's /api/embed endpoint. Input is
@@ -60,19 +60,16 @@ type embedResponse struct {
 //
 // An Embedder is safe for concurrent use by multiple goroutines.
 type Embedder struct {
-	host        string
-	model       string
-	client      *http.Client
-	logger      *slog.Logger
-	tracer      Tracer
-	maxRetries  int
-	baseBackoff time.Duration
-	maxBackoff  time.Duration
-	// sleep waits for d or until ctx is cancelled. Injecting it decouples the
-	// retry loop from the wall clock so callers (including tests) can supply a
-	// fake clock.
-	sleep func(ctx context.Context, d time.Duration) error
+	host    string
+	model   string
+	client  *http.Client
+	logger  *slog.Logger
+	tracer  Tracer
+	retrier *embedding.Retrier
 }
+
+// noKey fills the retrier's one-slot key pool, as Ollama needs no API key.
+const noKey = ""
 
 // NewEmbedder returns an Embedder targeting the Ollama server at host using the
 // given embedding model. It accepts the same options as NewProvider; the
@@ -111,15 +108,19 @@ func NewEmbedder(host, model string, opts ...ProviderOption) *Embedder {
 		baseBackoff = cfg.retryMaxBackoff
 	}
 	return &Embedder{
-		host:        host,
-		model:       model,
-		client:      client,
-		logger:      cfg.logger,
-		tracer:      cfg.tracer,
-		maxRetries:  maxRetries,
-		baseBackoff: baseBackoff,
-		maxBackoff:  cfg.retryMaxBackoff,
-		sleep:       sleepCtx,
+		host:   host,
+		model:  model,
+		client: client,
+		logger: cfg.logger,
+		tracer: cfg.tracer,
+		retrier: &embedding.Retrier{
+			Keys:          provpkg.NewKeyPool([]string{noKey}),
+			Classifier:    embedClassifier{},
+			MaxRetries:    maxRetries,
+			BaseBackoff:   baseBackoff,
+			MaxBackoff:    cfg.retryMaxBackoff,
+			QuotaCooldown: embedding.DefaultQuotaCooldown,
+		},
 	}
 }
 
@@ -128,19 +129,12 @@ func (e *Embedder) Model() string { return e.model }
 
 // Embed returns the embedding vector for a single input string.
 func (e *Embedder) Embed(ctx context.Context, input string) ([]float64, error) {
-	var verr error
-	if input == "" {
-		verr = errors.Join(verr, ErrEmptyInput)
-	}
-	if e.model == "" {
-		verr = errors.Join(verr, ErrEmptyModel)
-	}
-	if verr != nil {
-		return nil, verr
+	if err := embedding.Validate(e.model, []string{input}); err != nil {
+		return nil, fmt.Errorf("validating ollama embedding request: %w", err)
 	}
 	embs, err := e.embed(ctx, input, 1)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("embedding with ollama: %w", err)
 	}
 	return embs[0], nil
 }
@@ -150,66 +144,43 @@ func (e *Embedder) Embed(ctx context.Context, input string) ([]float64, error) {
 // dimension; a batch that returns mismatched dimensions yields
 // ErrDimensionMismatch.
 func (e *Embedder) EmbedBatch(ctx context.Context, inputs []string) ([][]float64, error) {
-	var verr error
-	if len(inputs) == 0 {
-		verr = errors.Join(verr, ErrEmptyInput)
+	if err := embedding.Validate(e.model, inputs); err != nil {
+		return nil, fmt.Errorf("validating ollama embedding request: %w", err)
 	}
-	for i, in := range inputs {
-		if in == "" {
-			verr = errors.Join(verr, fmt.Errorf("%w: input at index %d", ErrEmptyInput, i))
-		}
+	embs, err := e.embed(ctx, inputs, len(inputs))
+	if err != nil {
+		return nil, fmt.Errorf("embedding with ollama: %w", err)
 	}
-	if e.model == "" {
-		verr = errors.Join(verr, ErrEmptyModel)
-	}
-	if verr != nil {
-		return nil, verr
-	}
-	return e.embed(ctx, inputs, len(inputs))
+	return embs, nil
 }
 
-// embed performs the request with bounded retries and validates that the
-// response contains wantN embeddings of a single, consistent dimension.
+// embed sends the request with the shared retrier and checks that the
+// response holds wantN embeddings of one dimension.
 func (e *Embedder) embed(ctx context.Context, input any, wantN int) ([][]float64, error) {
-	defer e.tracer.StartRegion(ctx, embedRegionName).End()
-
-	var lastErr error
-	backoff := e.baseBackoff
-	for attempt := 0; attempt <= e.maxRetries; attempt++ {
-		if attempt > 0 {
-			if err := e.sleep(ctx, backoff); err != nil {
-				return nil, fmt.Errorf("embed: %w", err)
-			}
-			backoff *= 2
-			if e.maxBackoff > 0 && backoff > e.maxBackoff {
-				backoff = e.maxBackoff
-			}
-		}
-		res := e.doEmbed(ctx, input)
-		if res.err == nil {
-			return validateEmbeddings(res.embeddings, wantN)
-		}
-		lastErr = res.err
-		if res.tier != provpkg.TierShortTransient && res.tier != provpkg.TierShortRateLimit {
-			return nil, res.err
-		}
-		if res.retryAfter > backoff {
-			backoff = res.retryAfter
-		}
+	// The region starts now and ends when embed returns.
+	region := e.tracer.StartRegion(ctx, embedRegionName)
+	defer region.End()
+	embs, err := e.retrier.Do(ctx, wantN, func(ctx context.Context, _ *provpkg.Lease[string]) ([][]float64, provpkg.CallResult) {
+		return e.doEmbed(ctx, input)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("retrying embed request: %w", err)
 	}
-	return nil, fmt.Errorf("embed: retry budget exhausted after %d attempts: %w", e.maxRetries+1, lastErr)
+	return embs, nil
 }
 
-// embedResult carries one attempt's outcome so embed can decide whether to
-// retry without re-reading the response.
-type embedResult struct {
-	embeddings [][]float64
-	tier       provpkg.ErrorTier
-	retryAfter time.Duration
-	err        error
+// embedClassifier sorts failed embed requests by HTTP status.
+type embedClassifier struct{}
+
+func (embedClassifier) ClassifyError(in provpkg.ClassifyInput, _ provpkg.RetryContext) provpkg.ErrorTier {
+	return classifyTier(in.StatusCode, in.Err)
 }
 
-func (e *Embedder) doEmbed(ctx context.Context, input any) embedResult {
+func (embedClassifier) EnrichError(_ provpkg.ErrorTier, rawErr error, _ []byte) error { return rawErr }
+
+// doEmbed sends one embed request. A failure without a response, or with an
+// unreadable one, is retried like a server error.
+func (e *Embedder) doEmbed(ctx context.Context, input any) ([][]float64, provpkg.CallResult) {
 	res, err := doJSONPost(ctx, jsonPostRequest{
 		client: e.client,
 		logger: e.logger,
@@ -219,55 +190,21 @@ func (e *Embedder) doEmbed(ctx context.Context, input any) embedResult {
 	})
 	if err != nil {
 		if errors.Is(err, errRequestNotSent) {
-			return embedResult{tier: provpkg.TierTerminal, err: err}
+			return nil, provpkg.CallResult{Outcome: provpkg.OutcomeTerminal, Err: err}
 		}
-		return embedResult{tier: provpkg.TierShortTransient, retryAfter: res.retryAfter, err: fmt.Errorf("embed: %w", err)}
+		return nil, provpkg.CallResult{Outcome: provpkg.OutcomeProviderError, RetryAfter: res.retryAfter, Err: fmt.Errorf("embed: %w", err)}
 	}
-
 	if res.statusCode != http.StatusOK {
-		return embedResult{
-			tier:       classifyTier(res.statusCode, nil),
-			retryAfter: res.retryAfter,
-			err:        fmt.Errorf("%w: %d %s", provpkg.ErrUnexpectedStatus, res.statusCode, strings.TrimSpace(string(res.body))),
+		return nil, provpkg.CallResult{
+			Outcome:    provpkg.OutcomeProviderError,
+			StatusCode: res.statusCode,
+			RetryAfter: res.retryAfter,
+			Err:        fmt.Errorf("%w: %d %s", provpkg.ErrUnexpectedStatus, res.statusCode, strings.TrimSpace(string(res.body))),
 		}
 	}
-
 	var er embedResponse
 	if err := json.Unmarshal(res.body, &er); err != nil {
-		return embedResult{tier: provpkg.TierTerminal, err: fmt.Errorf("%w: parsing embed response: %w", provpkg.ErrInvalidResponsePart, err)}
+		return nil, provpkg.CallResult{Outcome: provpkg.OutcomeTerminal, Err: fmt.Errorf("%w: parsing embed response: %w", provpkg.ErrInvalidResponsePart, err)}
 	}
-	return embedResult{embeddings: er.Embeddings}
-}
-
-// validateEmbeddings enforces that the response holds exactly wantN vectors of
-// a single non-zero dimension.
-func validateEmbeddings(embeddings [][]float64, wantN int) ([][]float64, error) {
-	if len(embeddings) != wantN {
-		return nil, fmt.Errorf("%w: got %d embeddings, want %d", provpkg.ErrInvalidResponsePart, len(embeddings), wantN)
-	}
-	dim := len(embeddings[0])
-	for i, v := range embeddings {
-		if len(v) != dim {
-			return nil, fmt.Errorf("%w: embedding %d has dimension %d, want %d", ErrDimensionMismatch, i, len(v), dim)
-		}
-	}
-	if dim == 0 {
-		return nil, fmt.Errorf("%w: empty embedding vector", provpkg.ErrInvalidResponsePart)
-	}
-	return embeddings, nil
-}
-
-// sleepCtx waits for d or until ctx is cancelled, whichever comes first.
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return er.Embeddings, provpkg.CallResult{Outcome: provpkg.OutcomeSuccess}
 }

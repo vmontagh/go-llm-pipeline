@@ -200,7 +200,7 @@ func (g *Guard[T]) Call(ctx context.Context, lease *Lease[T], prompt string, ima
 func (g *Guard[T]) CallMessages(ctx context.Context, lease *Lease[T], msgs []Message) CallResult {
 	mc, ok := AsMessageCaller(g.Provider)
 	if !ok {
-		return g.unsupported(lease, ErrMessagesUnsupported)
+		return g.unsupported(ErrMessagesUnsupported)
 	}
 	return g.do(ctx, lease, func() CallResult { return mc.CallMessages(ctx, lease, msgs) })
 }
@@ -210,7 +210,7 @@ func (g *Guard[T]) CallMessages(ctx context.Context, lease *Lease[T], msgs []Mes
 func (g *Guard[T]) CallTools(ctx context.Context, lease *Lease[T], msgs []Message, tools []ToolSpec) CallResult {
 	tc, ok := AsToolCaller(g.Provider)
 	if !ok {
-		return g.unsupported(lease, ErrToolsUnsupported)
+		return g.unsupported(ErrToolsUnsupported)
 	}
 	return g.do(ctx, lease, func() CallResult { return tc.CallTools(ctx, lease, msgs, tools) })
 }
@@ -223,7 +223,7 @@ func (g *Guard[T]) CallTools(ctx context.Context, lease *Lease[T], msgs []Messag
 func (g *Guard[T]) Stream(ctx context.Context, lease *Lease[T], msgs []Message) (iter.Seq2[Chunk, error], CallResult) {
 	s, ok := AsStreamer(g.Provider)
 	if !ok {
-		return nil, g.unsupported(lease, ErrStreamUnsupported)
+		return nil, g.unsupported(ErrStreamUnsupported)
 	}
 	var seq iter.Seq2[Chunk, error]
 	res, free := g.start(ctx, lease, func() CallResult {
@@ -241,10 +241,8 @@ func (g *Guard[T]) Stream(ctx context.Context, lease *Lease[T], msgs []Message) 
 	}, res
 }
 
-// unsupported rejects a call the wrapped provider cannot make. It drops the
-// unused lease so the caller's Release cannot clear another call's cooldown.
-func (g *Guard[T]) unsupported(lease *Lease[T], err error) CallResult {
-	lease.drop()
+// unsupported rejects a call the wrapped provider cannot make.
+func (g *Guard[T]) unsupported(err error) CallResult {
 	return CallResult{Err: backoff.Permanent(fmt.Errorf("%w: %s", err, g.ProviderLabel())), Outcome: OutcomeTerminal}
 }
 
@@ -261,9 +259,9 @@ func (g *Guard[T]) start(ctx context.Context, lease *Lease[T], call func() CallR
 	for {
 		probe, err := g.acquire(ctx)
 		if err != nil {
-			return canceledResult(lease, err), func() {}
+			return canceledResult(err), func() {}
 		}
-		keyWait, keyReleased, ready := lease.ensureReady()
+		keyWait, ready := lease.ensureReady()
 		if ready {
 			start := g.cfg.clock.Now()
 			r := call()
@@ -282,17 +280,14 @@ func (g *Guard[T]) start(ctx context.Context, lease *Lease[T], call func() CallR
 		g.add(MetricGuardWaits)
 		select {
 		case <-ctx.Done():
-			return canceledResult(lease, ctx.Err()), func() {}
+			return canceledResult(ctx.Err()), func() {}
 		case <-timer:
-		case <-keyReleased:
 		}
 	}
 }
 
-// canceledResult drops the unused lease so the caller's Release cannot clear
-// a cooldown another call set on its key.
-func canceledResult[T any](lease *Lease[T], err error) CallResult {
-	lease.drop()
+// canceledResult reports a call canceled before it ran.
+func canceledResult(err error) CallResult {
 	return CallResult{Err: backoff.Permanent(fmt.Errorf("waiting for guard: %w", err)), Outcome: OutcomeTerminal}
 }
 

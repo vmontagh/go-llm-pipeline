@@ -1,6 +1,7 @@
 package vectorstore
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sort"
@@ -66,28 +67,47 @@ func (s *MemoryStore) Len() int {
 // Add inserts item, replacing any existing item with the same ID. The stored
 // item is a deep copy, so mutating item after Add does not affect the store.
 func (s *MemoryStore) Add(ctx context.Context, item Item) error {
+	return s.AddBatch(ctx, []Item{item})
+}
+
+// AddBatch inserts items as one unit: it validates every item before storing
+// any, so on error the store is unchanged. A later item replaces an earlier one
+// with the same ID. Stored items are deep copies.
+func (s *MemoryStore) AddBatch(ctx context.Context, items []Item) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("vectorstore: add cancelled: %w", err)
+		return fmt.Errorf("adding items: %w", err)
 	}
-	if item.ID == "" {
-		return fmt.Errorf("adding item: %w", ErrEmptyID)
+	if len(items) == 0 {
+		return nil
 	}
-	normalized, err := Normalize(item.Vector)
-	if err != nil {
-		return fmt.Errorf("adding item %q: %w", item.ID, err)
+	entries := make([]entry, len(items))
+	for i, item := range items {
+		if item.ID == "" {
+			return fmt.Errorf("adding item %d: %w", i, ErrEmptyID)
+		}
+		normalized, err := Normalize(item.Vector)
+		if err != nil {
+			return fmt.Errorf("adding item %q: %w", item.ID, err)
+		}
+		entries[i] = entry{item: copyItem(item), normalized: normalized}
 	}
+	dim := len(items[0].Vector)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("vectorstore: add cancelled: %w", err)
+		return fmt.Errorf("adding items: %w", err)
 	}
-	if s.dim == 0 {
-		s.dim = len(item.Vector)
-	} else if len(item.Vector) != s.dim {
-		return fmt.Errorf("adding item %q: %w: got %d, want %d", item.ID, ErrDimensionMismatch, len(item.Vector), s.dim)
+	want := cmp.Or(s.dim, dim)
+	for _, item := range items {
+		if len(item.Vector) != want {
+			return fmt.Errorf("adding item %q: %w: got %d, want %d", item.ID, ErrDimensionMismatch, len(item.Vector), want)
+		}
 	}
-	s.items[item.ID] = entry{item: copyItem(item), normalized: normalized}
+	s.dim = want
+	for _, e := range entries {
+		s.items[e.item.ID] = e
+	}
 	return nil
 }
 
@@ -141,8 +161,9 @@ func (s *MemoryStore) Get(ctx context.Context, id string) (Item, bool, error) {
 
 // Nearest returns up to limit neighbors ordered by descending cosine
 // similarity, breaking ties by ascending Item.ID. Returned items are deep
-// copies. It returns ErrInvalidLimit when limit is not positive.
-func (s *MemoryStore) Nearest(ctx context.Context, vector Vector, limit int) ([]Neighbor, error) {
+// copies. It returns ErrInvalidLimit when limit is not positive. Options such
+// as WithMetadata narrow which items are ranked.
+func (s *MemoryStore) Nearest(ctx context.Context, vector Vector, limit int, opts ...NearestOption) ([]Neighbor, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("querying nearest: %w", err)
 	}
@@ -154,7 +175,7 @@ func (s *MemoryStore) Nearest(ctx context.Context, vector Vector, limit int) ([]
 		return nil, fmt.Errorf("querying nearest: %w", err)
 	}
 
-	neighbors, err := s.snapshot(ctx, query, len(vector))
+	neighbors, err := s.snapshot(ctx, query, len(vector), opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -173,12 +194,13 @@ func (s *MemoryStore) Nearest(ctx context.Context, vector Vector, limit int) ([]
 	return neighbors, nil
 }
 
-// snapshot scores every stored item against the normalized query under the read
-// lock and returns freshly copied neighbors. It enforces the store's dimension
+// snapshot scores every stored item matching opts against the normalized
+// query under the read lock and returns freshly copied neighbors. It enforces the store's dimension
 // and honors cancellation, including on an empty store where the scan loop would
 // otherwise never run. Sorting is deliberately left to the caller so it happens
 // after the lock is released.
-func (s *MemoryStore) snapshot(ctx context.Context, query Vector, dim int) ([]Neighbor, error) {
+func (s *MemoryStore) snapshot(ctx context.Context, query Vector, dim int, opts ...NearestOption) ([]Neighbor, error) {
+	cfg := NewNearestOptions(opts...)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
@@ -192,6 +214,9 @@ func (s *MemoryStore) snapshot(ctx context.Context, query Vector, dim int) ([]Ne
 	for _, e := range s.items {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("querying nearest: scan cancelled: %w", err)
+		}
+		if !cfg.Matches(e.item) {
+			continue
 		}
 		neighbors = append(neighbors, Neighbor{
 			Item:  copyItem(e.item),

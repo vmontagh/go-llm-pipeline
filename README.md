@@ -258,6 +258,24 @@ A custom provider supports tools by implementing
 `AnalyzeWithTools` returns `provider.ErrToolsUnsupported`. The same error is returned for messages
 with tool parts sent to `AnalyzeMessages` or `StreamMessages`.
 
+#### Retrieval-augmented prompts
+
+`pkg/retrieval` indexes documents with any embedder that has `EmbedBatch` (the Ollama, OpenAI and
+Gemini embedders do) into a `pkg/vectorstore` store, retrieves the closest ones for a query, and
+renders them into a `pkg/promptregistry` template as `{{.Query}}` and `{{range .Docs}}{{.Doc.Text}}{{end}}`:
+
+```go
+r := retrieval.New(embedder, vectorstore.NewMemoryStore(), retrieval.WithMinScore(0.3))
+if err := r.Index(ctx, []retrieval.Doc{{ID: "paris", Text: "Street photography in Paris"}}); err != nil {
+	return err
+}
+tmpl := retrieval.Template{Renderer: registry, Name: "answer", Version: "v1"}
+prompt, err := r.Augment(ctx, tmpl, "a Paris cafe at night", 5, retrieval.WithBudget(4_000))
+```
+
+`Augment` orders documents by score, then ID, drops repeated texts and stops before the byte budget,
+so the same index always gives the same prompt. `Retrieve` returns the documents with their scores.
+
 ### Doctor diagnostics
 
 `pkg/doctor` checks local environment readiness before batch jobs. It is exposed
@@ -303,8 +321,8 @@ borderline conditions surface without blocking automation.
 | `pkg/llmjson` | Finds every JSON object in LLM output and repairs common faults: truncation, trailing or missing commas, comments, single quotes, Python literals, invalid escapes. |
 | `pkg/pipeline` | Concurrency utilities: generic worker-pool `Consume`, `PauseGate`, resumable runs (`Checkpoint`, `FileCheckpoint`, `Checkpointed`), and a dead-letter queue. |
 | `pkg/provider` | Concurrency-safe `KeyPool` of API credentials with per-key cooldown and rotation, and `Guard` for adaptive concurrency and a circuit breaker. |
-| `pkg/provider/openai` | Transport half of the analyzer Template Method for OpenAI. |
-| `pkg/provider/gemini` | Transport half of the analyzer Template Method for Gemini, calling the `generateContent` REST API over `net/http`. |
+| `pkg/provider/openai` | Transport half of the analyzer Template Method for OpenAI, plus an `Embedder` (`/embeddings`) that rotates over the API keys. |
+| `pkg/provider/gemini` | Transport half of the analyzer Template Method for Gemini, calling the `generateContent` REST API over `net/http`, plus an `Embedder` (`batchEmbedContents`) that rotates over the API keys. |
 | `pkg/provider/ollama` | Transport half of the analyzer Template Method for local Ollama, plus a local `Embedder` (`/api/embed`) that returns `[]float64` for `pkg/vectorstore`. |
 | `pkg/strategy` | Ensemble generation and judge-synthesis strategies (`Generator`/`Judge`). |
 | `pkg/policy` | Provider-agnostic retry/error taxonomy (tiers, `RetryPolicy`, error classification). |
@@ -315,6 +333,7 @@ borderline conditions surface without blocking automation.
 | `pkg/httputil` | Small protocol-level HTTP helpers, independent of business logic. |
 | `pkg/logger` | Helpers for creating `*slog.Logger` instances. |
 | `pkg/vectorstore` | Optional, dependency-free local vector store: in-memory nearest-neighbor search, deduplication, and threshold clustering over caller-supplied embeddings. |
+| `pkg/retrieval` | Retrieval-augmented prompts: batch-indexes documents through an embedder into a vector store, retrieves the closest ones for a query, and renders them into a `pkg/promptregistry` template within a byte budget. |
 | `pkg/promptregistry` | Versioned, offline-rendered prompt templates loaded from an `fs.FS`, with versioned rule overlays (`WithOverlay`, `VersionID`), byte budgets and golden-file tests. |
 | `pkg/cost` | Token usage and exact cost estimates: parses provider-reported usage, prices it with a caller-supplied `PriceTable`, aggregates per asset and model in a `Tracker` (optionally exporting metrics), and compares reports against a baseline. |
 | `pkg/cost/costtest` | Test helper that prices the calls recorded in cassettes and fails the test on unpriced models or a cost regression over a saved baseline, offline (`costtest.Check`). Responses without provider-reported usage are skipped and not counted. |
