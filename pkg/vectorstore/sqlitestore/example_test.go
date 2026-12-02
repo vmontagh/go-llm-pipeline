@@ -51,10 +51,8 @@ func runExample() error {
 		{ID: "east", Vector: vectorstore.Vector{1, 0}},
 		{ID: "north", Vector: vectorstore.Vector{0, 1}},
 	}
-	for _, item := range items {
-		if err := store.Add(ctx, item); err != nil {
-			return err
-		}
+	if err := store.AddBatch(ctx, items); err != nil {
+		return err
 	}
 
 	neighbors, err := store.Nearest(ctx, vectorstore.Vector{1, 0}, 1)

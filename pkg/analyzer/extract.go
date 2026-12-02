@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/vmontagh/go-llm-pipeline/pkg/llmjson"
 	"github.com/vmontagh/go-llm-pipeline/pkg/provider"
 )
 
@@ -28,6 +29,12 @@ var (
 	ErrMaxAttemptsExceeded = errors.New("analyzer: extraction exceeded max attempts")
 	// ErrNilAnalyzer is returned when Extract is called with a nil TextAnalyzer.
 	ErrNilAnalyzer = errors.New("analyzer: nil TextAnalyzer passed to Extract")
+	// ErrUngrounded is returned by CheckQuotes for a quote that does not
+	// appear in the source or is too short to locate.
+	ErrUngrounded = errors.New("analyzer: ungrounded quote")
+	// ErrOptionType is returned before any provider call when a WithCheck was
+	// built for a type other than Extract's T.
+	ErrOptionType = errors.New("analyzer: option type does not match Extract type")
 )
 
 // PublishFn is the event callback shape shared by Analyze and ExtractRequest.
@@ -68,6 +75,8 @@ type FeedbackInput struct {
 	ParseError error
 	// Fields lists the field-level violations when schema validation failed.
 	Fields []*FieldError
+	// CheckError is set when a WithCheck rejected the previous result.
+	CheckError error
 }
 
 type extractConfig struct {
@@ -76,6 +85,8 @@ type extractConfig struct {
 	schemaSet   bool
 	strict      bool
 	formatter   func(FeedbackInput) string
+	// checks holds each WithCheck function; resultCheck verifies their types.
+	checks []any
 }
 
 // ExtractOption configures Extract.
@@ -131,7 +142,8 @@ func WithFeedbackFormatter(fn func(FeedbackInput) string) ExtractOption {
 // and retries, bounded by WithMaxAttempts. It returns the decoded T on success,
 // or the zero T wrapped with ErrMaxAttemptsExceeded once the budget is spent.
 // The final error also wraps the last underlying cause (ErrJSONMalformed,
-// ErrSchemaValidation, or ErrDecode) for errors.Is matching.
+// ErrSchemaValidation, ErrDecode, or a WithCheck error) for errors.Is
+// matching.
 //
 // Extract populates an object root only. A WithSchema override whose root is not
 // an object (a non-object type, an object-excluding union, or a typeless schema
@@ -182,6 +194,10 @@ func Extract[T any](ctx context.Context, a TextAnalyzer, req ExtractRequest, opt
 	if err != nil {
 		return zero, fmt.Errorf("marshaling schema: %w", err)
 	}
+	check, err := resultCheck[T](cfg.checks)
+	if err != nil {
+		return zero, fmt.Errorf("configuring checks: %w", err)
+	}
 
 	var (
 		lastErr      error
@@ -199,6 +215,10 @@ func Extract[T any](ctx context.Context, a TextAnalyzer, req ExtractRequest, opt
 		}
 
 		value, feedback, err := decodeAndValidate[T](schema, raw, cfg.strict)
+		if err == nil {
+			err = check(value)
+			feedback = FeedbackInput{Schema: schema, Raw: raw, CheckError: err}
+		}
 		if err == nil {
 			return value, nil
 		}
@@ -270,17 +290,13 @@ func firstPresentKey(schema map[string]any, keys ...string) (string, bool) {
 // (valid, schema-conforming JSON that cannot map to T).
 func decodeAndValidate[T any](schema map[string]any, raw string, strict bool) (T, FeedbackInput, error) {
 	var zero T
-	objects := extractAllJSON(raw)
+	objects := llmjson.Objects(raw)
 	if len(objects) == 0 {
 		err := fmt.Errorf("%w: no JSON object found", ErrJSONMalformed)
 		return zero, FeedbackInput{Schema: schema, Raw: raw, ParseError: err}, err
 	}
 
 	objBytes := []byte(objects[0])
-	if !json.Valid(objBytes) {
-		err := fmt.Errorf("%w: response is not syntactically valid JSON", ErrJSONMalformed)
-		return zero, FeedbackInput{Schema: schema, Raw: raw, ParseError: err}, err
-	}
 
 	if err := Validate(schema, objBytes); err != nil {
 		return zero, FeedbackInput{Schema: schema, Raw: raw, Fields: fieldErrors(err)}, err
@@ -298,45 +314,57 @@ func decodeAndValidate[T any](schema map[string]any, raw string, strict bool) (T
 	return value, FeedbackInput{}, nil
 }
 
+// Prompt text Extract sends to the model.
+const (
+	schemaInstruction = "Respond with ONLY a single JSON object conforming to this JSON Schema:"
+	feedbackIntro     = "Your previous response was invalid and must be corrected."
+	decodeIntro       = "The response was valid JSON but did not match the required structure: "
+	malformedIntro    = "The response did not contain a valid JSON object: "
+	fieldErrorsIntro  = "Fix the following field errors:"
+	checkErrorsIntro  = "Fix the following problems:"
+	feedbackOutro     = "Return only the corrected JSON object, with no surrounding text."
+	listItem          = "- "
+	lineBreak         = "\n"
+	paragraphBreak    = lineBreak + lineBreak
+)
+
 // buildPrompt appends the schema instruction and, when the previous attempt
 // failed, the correction feedback to the base prompt. schemaJSON is the
 // pre-marshaled schema. Feedback is replaced each attempt rather than compounded.
 func buildPrompt(base, schemaJSON string, feedback *FeedbackInput, formatter func(FeedbackInput) string) string {
-	var b strings.Builder
-	b.WriteString(base)
-	b.WriteString("\n\nRespond with ONLY a single JSON object conforming to this JSON Schema:\n")
-	b.WriteString(schemaJSON)
+	prompt := base + paragraphBreak + schemaInstruction + lineBreak + schemaJSON
 	if feedback != nil {
-		b.WriteString("\n\n")
-		b.WriteString(formatter(*feedback))
+		prompt += paragraphBreak + formatter(*feedback)
 	}
-	return b.String()
+	return prompt
 }
 
 // defaultFeedback renders a deterministic correction message from a failed
 // attempt for the next prompt. It distinguishes malformed JSON from a
 // syntactically valid response that did not match the required structure
 // (ErrDecode) so the model gets actionable guidance.
-func defaultFeedback(in FeedbackInput) string {
-	var b strings.Builder
-	b.WriteString("Your previous response was invalid and must be corrected.")
-	if in.ParseError != nil {
-		if errors.Is(in.ParseError, ErrDecode) {
-			b.WriteString("\nThe response was valid JSON but did not match the required structure: ")
-		} else {
-			b.WriteString("\nThe response did not contain a valid JSON object: ")
-		}
-		b.WriteString(in.ParseError.Error())
+func defaultFeedback(in FeedbackInput) string { //nolint:gocritic // WithFeedbackFormatter takes FeedbackInput by value.
+	lines := []string{feedbackIntro}
+	switch {
+	case errors.Is(in.ParseError, ErrDecode):
+		lines = append(lines, decodeIntro+in.ParseError.Error())
+	case in.ParseError != nil:
+		lines = append(lines, malformedIntro+in.ParseError.Error())
 	}
 	if len(in.Fields) > 0 {
-		b.WriteString("\nFix the following field errors:")
+		lines = append(lines, fieldErrorsIntro)
 		for _, fe := range in.Fields {
-			b.WriteString("\n- ")
-			b.WriteString(fe.Error())
+			lines = append(lines, listItem+fe.Error())
 		}
 	}
-	b.WriteString("\nReturn only the corrected JSON object, with no surrounding text.")
-	return b.String()
+	if in.CheckError != nil {
+		lines = append(lines, checkErrorsIntro)
+		for line := range strings.SplitSeq(in.CheckError.Error(), lineBreak) {
+			lines = append(lines, listItem+line)
+		}
+	}
+	lines = append(lines, feedbackOutro)
+	return strings.Join(lines, lineBreak)
 }
 
 // fieldErrors extracts the *FieldError values from a (possibly joined)

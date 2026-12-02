@@ -19,8 +19,12 @@ components:
     in: pkg/observ/**
   analyzer:
     in: pkg/analyzer
+  llmjson:
+    in: pkg/llmjson/**
   provider:
     in: pkg/provider/**
+  embedding:
+    in: pkg/provider/internal/embedding/**
   gemini:
     in: pkg/provider/gemini/**
   openai:
@@ -47,6 +51,8 @@ components:
     in: pkg/semcache/**
   promptregistry:
     in: pkg/promptregistry/**
+  retrieval:
+    in: pkg/retrieval/**
   cost:
     in: pkg/cost
   costtest:
@@ -69,6 +75,12 @@ deps:
     anyVendorDeps: true
     mayDependOn:
       - doclinks
+
+  llmjson:
+    anyProjectDeps: false
+    anyVendorDeps: true
+    mayDependOn:
+      - llmjson
 
   logger:
     anyProjectDeps: false
@@ -109,6 +121,14 @@ deps:
       - trace
       - httputil
       - provider
+
+  # embedding is the embedders' shared retry code; Go's internal rule limits its importers.
+  embedding:
+    anyProjectDeps: false
+    anyVendorDeps: true
+    mayDependOn:
+      - provider
+      - embedding
 
   gemini:
     anyProjectDeps: false
@@ -157,6 +177,7 @@ deps:
       - httputil
       - provider
       - policy
+      - llmjson
       - analyzer
       - ollama # examples only: replayed from cassettes
       - llmvcr # examples only
@@ -225,6 +246,14 @@ deps:
     mayDependOn:
       - promptregistry
 
+  retrieval:
+    anyProjectDeps: false
+    anyVendorDeps: true
+    mayDependOn:
+      - vectorstore
+      - promptregistry
+      - retrieval
+
   cost:
     anyProjectDeps: false
     anyVendorDeps: true
@@ -261,3 +290,5 @@ deps:
       - ollama
       - vectorstore
       - vcrtest
+      - retrieval
+      - promptregistry

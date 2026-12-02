@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -681,6 +682,7 @@ func TestGuardUsesReadyKey(t *testing.T) {
 		Result  provider.CallResult
 		Keys    []string
 		Cooling bool // the key is still cooling after Release
+		Early   bool // the call returned before the cooldown ended or ctx was canceled
 	}
 	tests := []struct {
 		name     string
@@ -688,13 +690,13 @@ func TestGuardUsesReadyKey(t *testing.T) {
 		cool     bool // the leased key enters cooldown before the call
 		wantWait bool // the call waits for the cooldown to end
 		cancel   bool // the call is canceled while waiting instead
-		release  bool // another lease on the key is released while waiting instead
+		release  bool // another lease on the key is released first, which must not end the wait
 		want     outcome
 	}{
 		{name: "keyReady", keys: []string{"a", "b"}, want: outcome{Result: okResult, Keys: []string{"a"}}},
 		{name: "keyCooledSwapped", keys: []string{"a", "b"}, cool: true, want: outcome{Result: okResult, Keys: []string{"b"}}},
 		{name: "allKeysCooledWaits", keys: []string{"a"}, cool: true, wantWait: true, want: outcome{Result: okResult, Keys: []string{"a"}}},
-		{name: "keyReleasedWakesWaiter", keys: []string{"a"}, cool: true, wantWait: true, release: true, want: outcome{Result: okResult, Keys: []string{"a"}}},
+		{name: "otherReleaseKeepsCooldown", keys: []string{"a"}, cool: true, wantWait: true, release: true, want: outcome{Result: okResult, Keys: []string{"a"}}},
 		{
 			name: "canceledWhileKeyCooling", keys: []string{"a"}, cool: true, wantWait: true, cancel: true,
 			want: outcome{Result: provider.CallResult{Outcome: provider.OutcomeTerminal, Err: context.Canceled}, Cooling: true},
@@ -702,39 +704,44 @@ func TestGuardUsesReadyKey(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := newGuardFixture(t, []step{{res: okResult}})
-			pool := provider.NewKeyPoolWithClock(tt.keys, f.clock)
-			lease := acquireLease(t, pool)
-			var other *provider.Lease[string]
-			if tt.release {
-				other = acquireLease(t, pool)
-			}
-			if tt.cool {
-				coolKey(t, pool, lease.Index, cooldown)
-			}
-
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			done := make(chan provider.CallResult, 1)
-			go func() { done <- f.guard.Call(ctx, lease, "", nil) }()
-			if tt.wantWait {
-				<-f.metrics.waited
-				switch {
-				case tt.cancel:
-					cancel()
-				case tt.release:
-					other.Release()
-				default:
-					f.clock.advance(cooldown)
+			synctest.Test(t, func(t *testing.T) {
+				f := newGuardFixture(t, []step{{res: okResult}})
+				pool := provider.NewKeyPoolWithClock(tt.keys, f.clock)
+				lease := acquireLease(t, pool)
+				var other *provider.Lease[string]
+				if tt.release {
+					other = acquireLease(t, pool)
 				}
-			}
-			res := <-done
-			lease.Release()
+				if tt.cool {
+					coolKey(t, pool, lease.Index, cooldown)
+				}
 
-			got := outcome{Result: res, Keys: f.fake.keys, Cooling: pool.MinCooldown() > 0}
-			if diff := cmp.Diff(tt.want, got, cmpopts.EquateErrors()); diff != "" {
-				t.Errorf("Call() mismatch (-want +got):\n%s", diff)
-			}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan provider.CallResult, 1)
+				go func() { done <- f.guard.Call(ctx, lease, "", nil) }()
+				var early bool
+				if tt.wantWait {
+					<-f.metrics.waited
+					if tt.release {
+						other.Release()
+					}
+					synctest.Wait()
+					early = len(done) > 0
+					if tt.cancel {
+						cancel()
+					} else {
+						f.clock.advance(cooldown)
+					}
+				}
+				res := <-done
+				lease.Release()
+
+				got := outcome{Result: res, Keys: f.fake.keys, Cooling: pool.MinCooldown() > 0, Early: early}
+				if diff := cmp.Diff(tt.want, got, cmpopts.EquateErrors()); diff != "" {
+					t.Errorf("Call() mismatch (-want +got):\n%s", diff)
+				}
+			})
 		})
 	}
 }

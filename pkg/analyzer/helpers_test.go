@@ -234,8 +234,9 @@ func collectFieldErrors(err error) []analyzer.FieldError {
 }
 
 type invoice struct {
-	Number string  `json:"number" jsonschema:"minLength=1"`
-	Total  float64 `json:"total" jsonschema:"min=0"`
+	Number string   `json:"number" jsonschema:"minLength=1"`
+	Total  float64  `json:"total" jsonschema:"min=0"`
+	Tags   []string `json:"tags,omitempty"`
 }
 
 // scriptedAnalyzer returns the next scripted response on each Analyze call,

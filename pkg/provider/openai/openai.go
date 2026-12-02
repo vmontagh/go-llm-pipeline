@@ -311,7 +311,7 @@ func (t *transport) CallTools(ctx context.Context, lease *provpkg.Lease[string],
 	defer t.tracer.StartRegion(ctx, callRegionName).End()
 	req := buildRequest(t.model, msgs, t.responseSchemaName, t.responseSchema)
 	req.Tools = requestTools(tools)
-	body, failed := t.send(ctx, lease, req)
+	body, failed := t.send(ctx, lease, chatCompletionsPath, req)
 	if body == nil {
 		return failed
 	}
@@ -377,7 +377,7 @@ func (t *transport) Stream(ctx context.Context, lease *provpkg.Lease[string], ms
 	req := buildRequest(t.model, msgs, t.responseSchemaName, t.responseSchema)
 	req.Stream = true
 	req.StreamOptions = &StreamOptions{IncludeUsage: true}
-	body, failed := t.send(ctx, lease, req)
+	body, failed := t.send(ctx, lease, chatCompletionsPath, req)
 	if body == nil {
 		return nil, failed
 	}
@@ -451,18 +451,18 @@ func parseEvent(data []byte) (provpkg.Chunk, error) {
 	return c, nil
 }
 
-// send posts req. It returns the open body on 200 OK, and otherwise a nil
-// body and the failed result.
-func (t *transport) send(ctx context.Context, lease *provpkg.Lease[string], req *ChatGPTRequest) (io.ReadCloser, provpkg.CallResult) {
+// send posts req as JSON to path. It returns the open body on 200 OK, and
+// otherwise a nil body and the failed result.
+func (t *transport) send(ctx context.Context, lease *provpkg.Lease[string], path string, req any) (io.ReadCloser, provpkg.CallResult) {
 	reqB, err := json.Marshal(req)
 	if err != nil {
 		return nil, provpkg.CallResult{
 			Outcome: provpkg.OutcomeTerminal,
-			Err:     backoff.Permanent(fmt.Errorf("marshaling vision request: %w", err)),
+			Err:     backoff.Permanent(fmt.Errorf("marshaling request: %w", err)),
 		}
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.baseURL+chatCompletionsPath, bytes.NewReader(reqB))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.baseURL+path, bytes.NewReader(reqB))
 	if err != nil {
 		return nil, provpkg.CallResult{Outcome: provpkg.OutcomeTerminal, Err: backoff.Permanent(err)}
 	}

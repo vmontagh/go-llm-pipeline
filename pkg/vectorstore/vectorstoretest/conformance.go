@@ -40,6 +40,12 @@ const (
 	idZebra   = "zebra"
 )
 
+// nonmatchingFilter matches no seeded item, so a filtered query would return
+// nothing; validation and cancellation must still be reported.
+func nonmatchingFilter() map[string]string {
+	return map[string]string{"absent_key": "absent_value"}
+}
+
 // RunStoreConformance runs the shared [Store] behavioral contract against a
 // store produced by newStore. newStore must return a fresh, empty store each
 // call and may use tb.TempDir()/tb.Cleanup for resources.
@@ -54,7 +60,9 @@ func RunStoreConformance(t *testing.T, newStore func(tb testing.TB) Store) {
 
 	t.Run("AddNearestRoundTrip", func(t *testing.T) { testRoundTrip(t, newStore) })
 	t.Run("NearestOrdering", func(t *testing.T) { testNearestOrdering(t, newStore) })
+	t.Run("NearestWithMetadata", func(t *testing.T) { testNearestWithMetadata(t, newStore) })
 	t.Run("AddValidation", func(t *testing.T) { testAddValidation(t, newStore) })
+	t.Run("AddBatch", func(t *testing.T) { testAddBatch(t, newStore) })
 	t.Run("DimensionPinning", func(t *testing.T) { testDimensionPinning(t, newStore) })
 	t.Run("NearestErrors", func(t *testing.T) { testNearestErrors(t, newStore) })
 	t.Run("Upsert", func(t *testing.T) { testUpsert(t, newStore) })
@@ -221,6 +229,61 @@ func testNearestOrdering(t *testing.T, newStore func(tb testing.TB) Store) {
 	}
 }
 
+// testNearestWithMetadata checks that Nearest with WithMetadata ranks only
+// items whose metadata matches the filter, so limit counts matching items only.
+func testNearestWithMetadata(t *testing.T, newStore func(tb testing.TB) Store) {
+	t.Parallel()
+
+	const (
+		keyKind   = "kind"
+		keyLang   = "lang"
+		kindGroup = "group"
+		kindPhoto = "photo"
+		langEn    = "en"
+	)
+	// idEast scores highest but is a photo, so a filter for groups must skip it
+	// and still return two groups for limit 2.
+	seed := []vectorstore.Item{
+		{ID: idAlpha, Vector: vectorstore.Vector{1, 0.1}, Metadata: map[string]string{keyKind: kindGroup, keyLang: langEn}},
+		{ID: idEast, Vector: vectorstore.Vector{1, 0}, Metadata: map[string]string{keyKind: kindPhoto}},
+		{ID: idNorth, Vector: vectorstore.Vector{0, 1}, Metadata: map[string]string{keyKind: kindGroup, keyLang: ""}},
+		{ID: idZebra, Vector: vectorstore.Vector{1, 1}},
+	}
+	matching := func(filter map[string]string) []vectorstore.NearestOption {
+		return []vectorstore.NearestOption{vectorstore.WithMetadata(filter)}
+	}
+	everyID := []string{idEast, idAlpha, idZebra, idNorth}
+	tests := []struct {
+		name    string
+		opts    []vectorstore.NearestOption
+		limit   int
+		wantIDs []string
+	}{
+		{name: "nil_filter_matches_every_item", opts: matching(nil), limit: 4, wantIDs: everyID},
+		{name: "nil_option_is_skipped", opts: []vectorstore.NearestOption{nil}, limit: 4, wantIDs: everyID},
+		{name: "limit_counts_only_matching_items", opts: matching(map[string]string{keyKind: kindGroup}), limit: 2, wantIDs: []string{idAlpha, idNorth}},
+		{name: "every_filter_key_must_match", opts: matching(map[string]string{keyKind: kindGroup, keyLang: langEn}), limit: 4, wantIDs: []string{idAlpha}},
+		{name: "empty_value_needs_the_key", opts: matching(map[string]string{keyLang: ""}), limit: 4, wantIDs: []string{idNorth}},
+		{name: "no_matching_item", opts: matching(map[string]string{keyKind: "video"}), limit: 4},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newStore(t)
+			mustAdd(t, s, seed...)
+
+			got, err := s.Nearest(t.Context(), vectorstore.Vector{1, 0}, tc.limit, tc.opts...)
+			if err != nil {
+				t.Fatalf("Nearest(%d) = %v, want nil", tc.limit, err)
+			}
+			if diff := cmp.Diff(tc.wantIDs, neighborIDs(got)); diff != "" {
+				t.Errorf("Nearest(%d) IDs (-want +got):\n%s", tc.limit, diff)
+			}
+		})
+	}
+}
+
 // testAddValidation checks that Add rejects invalid items with the matching
 // sentinel error and that a rejected Add is a no-op: it persists nothing and
 // pins no dimension. Each row settles a valid item afterward and asserts it is
@@ -324,6 +387,102 @@ func testAddValidation(t *testing.T, newStore func(tb testing.TB) Store) {
 	}
 }
 
+// testAddBatch checks that AddBatch stores every item, and that a rejected
+// batch stores nothing and pins no dimension. Rows that settle a valid item of
+// another dimension afterward prove no dimension was pinned.
+func testAddBatch(t *testing.T, newStore func(tb testing.TB) Store) {
+	t.Parallel()
+
+	north := vectorstore.Item{ID: idNorth, Vector: vectorstore.Vector{0, 1}}
+	east := vectorstore.Item{ID: idEast, Vector: vectorstore.Vector{1, 0}}
+	settle := vectorstore.Item{ID: idSettle, Vector: vectorstore.Vector{1, 0, 0}}
+	tests := []struct {
+		name      string
+		seed      []vectorstore.Item
+		batch     []vectorstore.Item
+		wantErr   error
+		settle    vectorstore.Item
+		probe     vectorstore.Vector
+		wantItems []vectorstore.Item
+	}{
+		{
+			name:      "adds_every_item",
+			batch:     []vectorstore.Item{north, east},
+			probe:     east.Vector,
+			wantItems: []vectorstore.Item{east, north},
+		},
+		{
+			name:      "empty_batch_pins_no_dimension",
+			settle:    settle,
+			probe:     settle.Vector,
+			wantItems: []vectorstore.Item{settle},
+		},
+		{
+			name:      "later_item_with_the_same_id_wins",
+			batch:     []vectorstore.Item{{ID: idNorth, Vector: east.Vector}, north},
+			probe:     north.Vector,
+			wantItems: []vectorstore.Item{north},
+		},
+		{
+			name:      "empty_id_rejects_the_batch",
+			batch:     []vectorstore.Item{north, {Vector: east.Vector}},
+			wantErr:   vectorstore.ErrEmptyID,
+			settle:    settle,
+			probe:     settle.Vector,
+			wantItems: []vectorstore.Item{settle},
+		},
+		{
+			name:      "invalid_vector_rejects_the_batch",
+			batch:     []vectorstore.Item{north, {ID: idEast, Vector: vectorstore.Vector{0, 0}}},
+			wantErr:   vectorstore.ErrInvalidVector,
+			settle:    settle,
+			probe:     settle.Vector,
+			wantItems: []vectorstore.Item{settle},
+		},
+		{
+			name:      "mixed_dimensions_reject_the_batch",
+			batch:     []vectorstore.Item{north, settle},
+			wantErr:   vectorstore.ErrDimensionMismatch,
+			settle:    settle,
+			probe:     settle.Vector,
+			wantItems: []vectorstore.Item{settle},
+		},
+		{
+			name:      "store_dimension_mismatch_rejects_the_batch",
+			seed:      []vectorstore.Item{east},
+			batch:     []vectorstore.Item{settle, {ID: idNorth, Vector: vectorstore.Vector{0, 1, 0}}},
+			wantErr:   vectorstore.ErrDimensionMismatch,
+			probe:     east.Vector,
+			wantItems: []vectorstore.Item{east},
+		},
+	}
+
+	for i := range tests {
+		tc := &tests[i]
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newStore(t)
+			mustAdd(t, s, tc.seed...)
+
+			err := s.AddBatch(t.Context(), tc.batch)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("AddBatch(%+v) error mismatch (-want +got):\n%s", tc.batch, diff)
+			}
+
+			if tc.settle.ID != "" {
+				mustAdd(t, s, tc.settle)
+			}
+			got, err := s.Nearest(t.Context(), tc.probe, len(tc.batch)+len(tc.seed)+1)
+			if err != nil {
+				t.Fatalf("Nearest(%v) = %v, want nil", tc.probe, err)
+			}
+			if diff := cmp.Diff(tc.wantItems, neighborItems(got), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("store state after AddBatch(%+v) (-want +got):\n%s", tc.batch, diff)
+			}
+		})
+	}
+}
+
 // testDimensionPinning checks that the store pins its dimension on the first
 // SUCCESSFUL Add: a failed first Add and an empty-store Nearest must not pin a
 // dimension, and a same-ID upsert with a mismatched dimension must be rejected
@@ -415,9 +574,15 @@ func testDimensionPinning(t *testing.T, newStore func(tb testing.TB) Store) {
 }
 
 // testNearestErrors checks that Nearest rejects invalid limits, invalid query
-// vectors, and mismatched query dimensions with the matching sentinel error.
+// vectors, and mismatched query dimensions with the matching sentinel error,
+// even when a filter matches nothing and the query would return no neighbors.
 func testNearestErrors(t *testing.T, newStore func(tb testing.TB) Store) {
 	t.Parallel()
+
+	optionSets := map[string][]vectorstore.NearestOption{
+		"no_options":         nil,
+		"nonmatching_filter": {vectorstore.WithMetadata(nonmatchingFilter())},
+	}
 
 	seed := []vectorstore.Item{{ID: "a", Vector: vectorstore.Vector{1, 0}}}
 	tests := []struct {
@@ -461,9 +626,11 @@ func testNearestErrors(t *testing.T, newStore func(tb testing.TB) Store) {
 				mustAdd(t, s, seed...)
 			}
 
-			_, err := s.Nearest(t.Context(), tc.query, tc.limit)
-			if diff := cmp.Diff(tc.want, err, cmpopts.EquateErrors()); diff != "" {
-				t.Errorf("Nearest(%v, %d) error mismatch (-want +got):\n%s", tc.query, tc.limit, diff)
+			for name, opts := range optionSets {
+				_, err := s.Nearest(t.Context(), tc.query, tc.limit, opts...)
+				if diff := cmp.Diff(tc.want, err, cmpopts.EquateErrors()); diff != "" {
+					t.Errorf("Nearest(%v, %d) with %s error mismatch (-want +got):\n%s", tc.query, tc.limit, name, diff)
+				}
 			}
 		})
 	}
@@ -529,8 +696,13 @@ func testDefensiveCopy(t *testing.T, newStore func(tb testing.TB) Store) {
 	// scores exactly 1.0. Each case corrupts a caller-visible alias, then the
 	// shared re-query below checks the store kept its own copy: an aliased
 	// store returns a different item and/or a score below 1.
+	mutateInput := func(_ *testing.T, _ Store, in vectorstore.Item) {
+		in.Vector[0], in.Vector[1] = 0, 1
+		in.Metadata["k"] = "mutated"
+	}
 	tests := []struct {
 		name    string
+		batch   bool
 		corrupt func(t *testing.T, s Store, in vectorstore.Item)
 	}{
 		{
@@ -539,11 +711,13 @@ func testDefensiveCopy(t *testing.T, newStore func(tb testing.TB) Store) {
 			// returns the wrong score. A collinear change would be invisible
 			// to cosine similarity, so flip the direction to {0,1} (cos 0.8
 			// against {3,4}).
-			name: "input mutated after add",
-			corrupt: func(_ *testing.T, _ Store, in vectorstore.Item) {
-				in.Vector[0], in.Vector[1] = 0, 1
-				in.Metadata["k"] = "mutated"
-			},
+			name:    "input mutated after add",
+			corrupt: mutateInput,
+		},
+		{
+			name:    "input_mutated_after_add_batch",
+			batch:   true,
+			corrupt: mutateInput,
 		},
 		{
 			// Mutate a returned neighbor after a query; the store must not share
@@ -577,7 +751,13 @@ func testDefensiveCopy(t *testing.T, newStore func(tb testing.TB) Store) {
 			// normalizing {3,4} changes it, whereas an already-unit vector
 			// would hide a backend that mutates the caller's slice during Add.
 			in := vectorstore.Item{ID: "a", Vector: vectorstore.Vector{3, 4}, Metadata: map[string]string{"k": "v"}}
-			mustAdd(t, s, in)
+			if tc.batch {
+				if err := s.AddBatch(t.Context(), []vectorstore.Item{in}); err != nil {
+					t.Fatalf("AddBatch(%+v) = %v, want nil", in, err)
+				}
+			} else {
+				mustAdd(t, s, in)
+			}
 
 			if diff := cmp.Diff(vectorstore.Vector{3, 4}, in.Vector); diff != "" {
 				t.Errorf("Add mutated caller vector in place (-want +got):\n%s", diff)
@@ -620,8 +800,15 @@ func testContextCancellation(t *testing.T, newStore func(tb testing.TB) Store) {
 	addOp := func(ctx context.Context, s Store) error {
 		return s.Add(ctx, item)
 	}
+	addBatchOp := func(ctx context.Context, s Store) error {
+		return s.AddBatch(ctx, []vectorstore.Item{item})
+	}
 	nearestOp := func(ctx context.Context, s Store) error {
 		_, err := s.Nearest(ctx, vectorstore.Vector{1, 0}, 1)
+		return err
+	}
+	nearestFilteredOp := func(ctx context.Context, s Store) error {
+		_, err := s.Nearest(ctx, vectorstore.Vector{1, 0}, 1, vectorstore.WithMetadata(nonmatchingFilter()))
 		return err
 	}
 
@@ -645,10 +832,28 @@ func testContextCancellation(t *testing.T, newStore func(tb testing.TB) Store) {
 			wantIDs: []string{idResized},
 		},
 		{
+			name:    "add_batch_canceled",
+			ctxFn:   canceledContext,
+			op:      addBatchOp,
+			wantErr: context.Canceled,
+			settle:  vectorstore.Item{ID: idResized, Vector: vectorstore.Vector{1, 0, 0}},
+			probe:   vectorstore.Vector{1, 0, 0},
+			wantIDs: []string{idResized},
+		},
+		{
 			name:    "nearest canceled",
 			seed:    true,
 			ctxFn:   canceledContext,
 			op:      nearestOp,
+			wantErr: context.Canceled,
+			probe:   vectorstore.Vector{1, 0},
+			wantIDs: []string{"a"},
+		},
+		{
+			name:    "nearest_with_nonmatching_filter_canceled",
+			seed:    true,
+			ctxFn:   canceledContext,
+			op:      nearestFilteredOp,
 			wantErr: context.Canceled,
 			probe:   vectorstore.Vector{1, 0},
 			wantIDs: []string{"a"},

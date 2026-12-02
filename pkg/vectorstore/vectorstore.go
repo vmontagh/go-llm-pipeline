@@ -51,6 +51,12 @@ var (
 	// ErrNilMetric is returned when [ClusterByDistance] is called with a nil
 	// metric, which has no distance to evaluate.
 	ErrNilMetric = errors.New("nil metric")
+	// ErrUnsupportedVersion is returned by [MemoryStore.ReadFrom] when the
+	// input was written in an encoding version it does not read.
+	ErrUnsupportedVersion = errors.New("unsupported version")
+	// ErrInvalidUTF8 is returned by MemoryStore.WriteTo when an ID or metadata
+	// string is not valid UTF-8 and so cannot be saved exactly.
+	ErrInvalidUTF8 = errors.New("invalid utf-8")
 )
 
 // Vector is an embedding vector. Callers pass raw vectors; stores and helpers
@@ -69,6 +75,51 @@ type Item struct {
 	// is copied on input and output so stored data cannot be mutated through a
 	// shared reference.
 	Metadata map[string]string
+}
+
+// HasMetadata reports whether every key in filter is present in the item's
+// metadata with the same value. An empty filter matches every item.
+func (i Item) HasMetadata(filter map[string]string) bool {
+	for k, want := range filter {
+		if got, ok := i.Metadata[k]; !ok || got != want {
+			return false
+		}
+	}
+	return true
+}
+
+// NearestOption narrows a Nearest query.
+type NearestOption func(*NearestOptions)
+
+// NearestOptions is the query configuration built from NearestOption values.
+// Store implementations build it with NewNearestOptions.
+type NearestOptions struct {
+	// Metadata keeps only items for which Item.HasMetadata(Metadata) is true.
+	Metadata map[string]string
+}
+
+// WithMetadata limits Nearest to items whose metadata contains every key of
+// filter with the same value, so limit counts matching items only.
+func WithMetadata(filter map[string]string) NearestOption {
+	return func(o *NearestOptions) { o.Metadata = filter }
+}
+
+// NewNearestOptions applies opts in order to a zero NearestOptions, skipping
+// nil options so callers can build option lists conditionally.
+func NewNearestOptions(opts ...NearestOption) NearestOptions {
+	var o NearestOptions
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		opt(&o)
+	}
+	return o
+}
+
+// Matches reports whether item passes every condition in o.
+func (o NearestOptions) Matches(item Item) bool {
+	return item.HasMetadata(o.Metadata)
 }
 
 // Neighbor is a single nearest-neighbor result. Score is the cosine similarity

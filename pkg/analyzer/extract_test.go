@@ -12,6 +12,9 @@ import (
 	"github.com/vmontagh/go-llm-pipeline/pkg/analyzer"
 )
 
+// errRejected is returned by a WithCheck that rejects every result.
+var errRejected = errors.New("rejected")
+
 // TestExtractSchemaMarshalFailure covers F6: an unmarshalable WithSchema makes
 // Extract fail fast, before any provider call.
 func TestExtractSchemaMarshalFailure(t *testing.T) {
@@ -302,6 +305,10 @@ func TestExtractTypelessRoot(t *testing.T) {
 func TestExtract(t *testing.T) {
 	t.Parallel()
 
+	const source = "Invoice A-1 for consulting\n  services"
+	tagsGrounded := analyzer.WithCheck(func(v invoice) error { return analyzer.CheckQuotes(source, v.Tags) })
+	rejects := analyzer.WithCheck(func(invoice) error { return errRejected })
+
 	tests := []struct {
 		name          string
 		responses     []string
@@ -312,41 +319,112 @@ func TestExtract(t *testing.T) {
 		wantPromptHas string // substring expected in the final prompt
 	}{
 		{
-			name:      "success first attempt",
+			name:      "success_first_attempt",
 			responses: []string{`{"number":"A-1","total":42}`},
 			want:      invoice{Number: "A-1", Total: 42},
 			wantCalls: 1,
 		},
 		{
-			name:          "malformed json recovers",
+			name:          "malformed_json_recovers",
 			responses:     []string{"sorry, no json here", `{"number":"A-2","total":10}`},
 			want:          invoice{Number: "A-2", Total: 10},
 			wantCalls:     2,
 			wantPromptHas: "did not contain a valid JSON object",
 		},
 		{
-			name:          "field validation recovers",
+			name:      "truncated_json_is_repaired",
+			responses: []string{`{"number":"A-5","total":5`},
+			want:      invoice{Number: "A-5", Total: 5},
+			wantCalls: 1,
+		},
+		{
+			name:      "malformed_json_followed_by_prose",
+			responses: []string{`Here: {"number":"A-6","total":6,} Hope this helps.`},
+			want:      invoice{Number: "A-6", Total: 6},
+			wantCalls: 1,
+		},
+		{
+			name:      "fenced_json_followed_by_prose",
+			responses: []string{"```json\n{\"number\":\"A-7\",\"total\":7,}\n```\nThanks!"},
+			want:      invoice{Number: "A-7", Total: 7},
+			wantCalls: 1,
+		},
+		{
+			name:      "comma_inside_a_string_is_kept",
+			responses: []string{`{"number":"A-8","total":8,"tags":["Hello,"],}`},
+			want:      invoice{Number: "A-8", Total: 8, Tags: []string{"Hello,"}},
+			wantCalls: 1,
+		},
+		{
+			name:      "repairable_json_before_an_invalid_object",
+			responses: []string{"{\"number\":\"A-9\",\"total\":9,}\n{\"note\":\"\\uZZZZ\"}"},
+			want:      invoice{Number: "A-9", Total: 9},
+			wantCalls: 1,
+		},
+		{
+			name:      "repairable_json_before_prose_with_backslashes",
+			responses: []string{"{\"number\":\"A-10\",\"total\":10,}\nSaved to C:\\temp\\invoice.json"},
+			want:      invoice{Number: "A-10", Total: 10},
+			wantCalls: 1,
+		},
+		{
+			name:          "field_validation_recovers",
 			responses:     []string{`{"number":"","total":-5}`, `{"number":"A-3","total":5}`},
 			want:          invoice{Number: "A-3", Total: 5},
 			wantCalls:     2,
 			wantPromptHas: "minLength",
 		},
 		{
-			name:      "persistent validation failure",
+			name:      "persistent_validation_failure",
 			responses: []string{`{"number":"","total":-1}`},
 			opts:      []analyzer.ExtractOption{analyzer.WithMaxAttempts(2)},
 			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, analyzer.ErrSchemaValidation},
 			wantCalls: 2,
 		},
 		{
-			name:          "type mismatch recovers via field feedback",
+			name:          "type_mismatch_recovers_via_field_feedback",
 			responses:     []string{`{"number":"A-4","total":"lots"}`, `{"number":"A-4","total":7}`},
 			want:          invoice{Number: "A-4", Total: 7},
 			wantCalls:     2,
 			wantPromptHas: "expected number",
 		},
 		{
-			name:      "persistent malformed json",
+			name:      "grounded_quotes_pass",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting services"]}`},
+			opts:      []analyzer.ExtractOption{tagsGrounded},
+			want:      invoice{Number: "A-1", Total: 1, Tags: []string{"consulting services"}},
+			wantCalls: 1,
+		},
+		{
+			name:      "ungrounded_quote_recovers",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting work"]}`, `{"number":"A-1","total":1,"tags":["consulting"]}`},
+			opts:      []analyzer.ExtractOption{tagsGrounded},
+			want:      invoice{Number: "A-1", Total: 1, Tags: []string{"consulting"}},
+			wantCalls: 2,
+			wantPromptHas: `Fix the following problems:
+- analyzer: ungrounded quote: "consulting work" is not in the source, copy it exactly`,
+		},
+		{
+			name:      "persistent_ungrounded_quote",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting work"]}`},
+			opts:      []analyzer.ExtractOption{tagsGrounded, analyzer.WithMaxAttempts(2)},
+			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, analyzer.ErrUngrounded},
+			wantCalls: 2,
+		},
+		{
+			name:      "every_failing_check_is_reported",
+			responses: []string{`{"number":"A-1","total":1,"tags":["consulting work"]}`},
+			opts:      []analyzer.ExtractOption{rejects, tagsGrounded, analyzer.WithMaxAttempts(1)},
+			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, errRejected, analyzer.ErrUngrounded},
+			wantCalls: 1,
+		},
+		{
+			name:     "check_for_another_type",
+			opts:     []analyzer.ExtractOption{analyzer.WithCheck(func(string) error { return nil })},
+			wantErrs: []error{analyzer.ErrOptionType},
+		},
+		{
+			name:      "persistent_malformed_json",
 			responses: []string{"not json"},
 			opts:      []analyzer.ExtractOption{analyzer.WithMaxAttempts(3)},
 			wantErrs:  []error{analyzer.ErrMaxAttemptsExceeded, analyzer.ErrJSONMalformed},
@@ -378,7 +456,7 @@ func TestExtract(t *testing.T) {
 			if len(a.prompts) != tc.wantCalls {
 				t.Errorf("Analyze called %d times, want %d", len(a.prompts), tc.wantCalls)
 			}
-			if !strings.Contains(a.prompts[0], "JSON Schema") {
+			if len(a.prompts) > 0 && !strings.Contains(a.prompts[0], "JSON Schema") {
 				t.Errorf("first prompt missing schema instruction: %q", a.prompts[0])
 			}
 			if tc.wantPromptHas != "" {

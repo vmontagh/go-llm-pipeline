@@ -1,0 +1,117 @@
+---
+version: 2
+interactions:
+    - id: 0
+      request:
+        proto: HTTP/1.1
+        proto_major: 1
+        proto_minor: 1
+        content_length: 715
+        transfer_encoding: []
+        trailer: {}
+        host: localhost:11434
+        remote_addr: ""
+        request_uri: ""
+        body: |-
+            {
+              "model": "qwen3",
+              "prompt": "List the posting rules in this group description, quoting the text of each rule:\nPhotos must be taken within the last 30 days. No watermarks or borders.\n\nRespond with ONLY a single JSON object conforming to this JSON Schema:\n{\"additionalProperties\":false,\"properties\":{\"rules\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"quote\":{\"type\":\"string\"},\"rule\":{\"type\":\"string\"}},\"required\":[\"rule\",\"quote\"],\"type\":\"object\"},\"type\":\"array\"}},\"required\":[\"rules\"],\"type\":\"object\"}",
+              "images": null,
+              "stream": false,
+              "format": "json",
+              "options": {
+                "num_ctx": 8192,
+                "num_predict": 1024,
+                "temperature": 0.3
+              }
+            }
+        form: {}
+        headers:
+            Content-Type:
+                - application/json
+        url: http://localhost:11434/api/generate
+        method: POST
+      response:
+        proto: HTTP/1.1
+        proto_major: 1
+        proto_minor: 1
+        transfer_encoding: []
+        trailer: {}
+        content_length: 298
+        uncompressed: false
+        body: |
+            {
+              "done": true,
+              "done_reason": "stop",
+              "eval_count": 41,
+              "model": "qwen3",
+              "prompt_eval_count": 120,
+              "response": "{\"rules\":[{\"rule\":\"recent photos only\",\"quote\":\"Photos must be from the last 30 days.\"},{\"rule\":\"no watermarks\",\"quote\":\"No watermarks or borders.\"}]}"
+            }
+        headers:
+            Content-Length:
+                - "298"
+            Content-Type:
+                - application/json
+            Date:
+                - Mon, 30 Nov 2026 06:19:36 GMT
+        status: 200 OK
+        code: 200
+        duration: 1.2s
+    - id: 1
+      request:
+        proto: HTTP/1.1
+        proto_major: 1
+        proto_minor: 1
+        content_length: 982
+        transfer_encoding: []
+        trailer: {}
+        host: localhost:11434
+        remote_addr: ""
+        request_uri: ""
+        body: |-
+            {
+              "model": "qwen3",
+              "prompt": "List the posting rules in this group description, quoting the text of each rule:\nPhotos must be taken within the last 30 days. No watermarks or borders.\n\nRespond with ONLY a single JSON object conforming to this JSON Schema:\n{\"additionalProperties\":false,\"properties\":{\"rules\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"quote\":{\"type\":\"string\"},\"rule\":{\"type\":\"string\"}},\"required\":[\"rule\",\"quote\"],\"type\":\"object\"},\"type\":\"array\"}},\"required\":[\"rules\"],\"type\":\"object\"}\n\nYour previous response was invalid and must be corrected.\nFix the following problems:\n- analyzer: ungrounded quote: \"Photos must be from the last 30 days.\" is not in the source, copy it exactly\nReturn only the corrected JSON object, with no surrounding text.",
+              "images": null,
+              "stream": false,
+              "format": "json",
+              "options": {
+                "num_ctx": 8192,
+                "num_predict": 1024,
+                "temperature": 0.3
+              }
+            }
+        form: {}
+        headers:
+            Content-Type:
+                - application/json
+        url: http://localhost:11434/api/generate
+        method: POST
+      response:
+        proto: HTTP/1.1
+        proto_major: 1
+        proto_minor: 1
+        transfer_encoding: []
+        trailer: {}
+        content_length: 306
+        uncompressed: false
+        body: |
+            {
+              "done": true,
+              "done_reason": "stop",
+              "eval_count": 44,
+              "model": "qwen3",
+              "prompt_eval_count": 180,
+              "response": "{\"rules\":[{\"rule\":\"recent photos only\",\"quote\":\"Photos must be taken within the last 30 days.\"},{\"rule\":\"no watermarks\",\"quote\":\"No watermarks or borders.\"}]}"
+            }
+        headers:
+            Content-Length:
+                - "306"
+            Content-Type:
+                - application/json
+            Date:
+                - Mon, 30 Nov 2026 06:19:36 GMT
+        status: 200 OK
+        code: 200
+        duration: 1.2s

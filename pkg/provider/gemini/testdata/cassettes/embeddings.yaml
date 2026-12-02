@@ -1,0 +1,66 @@
+---
+version: 2
+interactions:
+    - id: 0
+      request:
+        proto: HTTP/1.1
+        proto_major: 1
+        proto_minor: 1
+        content_length: 189
+        transfer_encoding: []
+        trailer: {}
+        host: 127.0.0.1:64690
+        remote_addr: ""
+        request_uri: ""
+        body: |-
+            {
+              "requests": [
+                {
+                  "model": "models/gemini-embedding-001",
+                  "content": {
+                    "parts": [
+                      {
+                        "text": "hello"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        form: {}
+        headers:
+            Content-Type:
+                - application/json
+            X-Goog-Api-Key:
+                - REDACTED
+        url: http://127.0.0.1:64690/models/gemini-embedding-001:batchEmbedContents
+        method: POST
+      response:
+        proto: HTTP/1.1
+        proto_major: 1
+        proto_minor: 1
+        transfer_encoding: []
+        trailer: {}
+        content_length: 88
+        uncompressed: false
+        body: |-
+            {
+              "embeddings": [
+                {
+                  "values": [
+                    0.6,
+                    0.8
+                  ]
+                }
+              ]
+            }
+        headers:
+            Content-Length:
+                - "88"
+            Content-Type:
+                - application/json
+            Date:
+                - Mon, 30 Nov 2026 06:29:19 GMT
+        status: 200 OK
+        code: 200
+        duration: 1.107167ms
