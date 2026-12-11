@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -394,5 +395,69 @@ func TestPauseGate(t *testing.T) {
 			t.Parallel()
 			tc.run(t)
 		})
+	}
+}
+
+func TestPauseGateWaitersParked(t *testing.T) {
+	t.Parallel()
+
+	type closed struct {
+		BeforeLater, AfterLater bool
+	}
+	tests := []struct {
+		name          string
+		n             int
+		alreadyParked int
+		laterParked   int
+		want          closed
+	}{
+		{name: "already_parked", n: 1, alreadyParked: 1, want: closed{BeforeLater: true, AfterLater: true}},
+		{name: "closes_when_first_waiter_parks", n: 1, laterParked: 1, want: closed{AfterLater: true}},
+		{name: "waits_for_second_waiter", n: 2, alreadyParked: 1, laterParked: 1, want: closed{AfterLater: true}},
+		{name: "stays_open_below_n", n: 3, alreadyParked: 1, laterParked: 1},
+		{name: "non_positive_n_closed_immediately", want: closed{BeforeLater: true, AfterLater: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				g := NewPauseGate()
+				g.Pause()
+				defer g.Stop()
+				parkWaiters(t, g, tc.alreadyParked)
+
+				ch := g.WaitersParked(tc.n)
+				var got closed
+				got.BeforeLater = isClosed(ch)
+				parkWaiters(t, g, tc.laterParked)
+				got.AfterLater = isClosed(ch)
+
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Errorf("WaitersParked(%d) closed state diff (-want +got):\n%s", tc.n, diff)
+				}
+			})
+		})
+	}
+}
+
+// parkWaiters starts n callers on the paused gate and waits until they block.
+func parkWaiters(t *testing.T, g *PauseGate, n int) {
+	t.Helper()
+	for range n {
+		go func() {
+			if err := g.WaitIfPaused(t.Context()); !errors.Is(err, ErrDraining) {
+				t.Errorf("WaitIfPaused() = %v, want ErrDraining", err)
+			}
+		}()
+	}
+	synctest.Wait()
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
