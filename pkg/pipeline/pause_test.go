@@ -401,21 +401,30 @@ func TestPauseGate(t *testing.T) {
 func TestPauseGateWaitersParked(t *testing.T) {
 	t.Parallel()
 
-	type closed struct {
-		BeforeLater, AfterLater bool
+	// result records, per threshold, whether its channel was closed right after
+	// registration and after each later parking step, plus the pending count.
+	type result struct {
+		Closed  [][]bool
+		Pending int
 	}
 	tests := []struct {
 		name          string
-		n             int
 		alreadyParked int
-		laterParked   int
-		want          closed
+		thresholds    []int
+		steps         []int
+		want          result
 	}{
-		{name: "already_parked", n: 1, alreadyParked: 1, want: closed{BeforeLater: true, AfterLater: true}},
-		{name: "closes_when_first_waiter_parks", n: 1, laterParked: 1, want: closed{AfterLater: true}},
-		{name: "waits_for_second_waiter", n: 2, alreadyParked: 1, laterParked: 1, want: closed{AfterLater: true}},
-		{name: "stays_open_below_n", n: 3, alreadyParked: 1, laterParked: 1},
-		{name: "non_positive_n_closed_immediately", want: closed{BeforeLater: true, AfterLater: true}},
+		{name: "already_parked", alreadyParked: 1, thresholds: []int{1}, want: result{Closed: [][]bool{{true}}}},
+		{name: "closes_when_first_waiter_parks", thresholds: []int{1}, steps: []int{1}, want: result{Closed: [][]bool{{false}, {true}}, Pending: 1}},
+		{name: "waits_for_second_waiter", alreadyParked: 1, thresholds: []int{2}, steps: []int{1}, want: result{Closed: [][]bool{{false}, {true}}, Pending: 1}},
+		{name: "stays_open_below_n", alreadyParked: 1, thresholds: []int{3}, steps: []int{1}, want: result{Closed: [][]bool{{false}, {false}}, Pending: 1}},
+		{name: "non_positive_n_closed_immediately", thresholds: []int{0}, want: result{Closed: [][]bool{{true}}}},
+		{
+			name:       "broadcasts_to_each_threshold",
+			thresholds: []int{2, 1, 2},
+			steps:      []int{1, 1},
+			want:       result{Closed: [][]bool{{false, false, false}, {false, true, false}, {true, true, true}}, Pending: 2},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -426,14 +435,18 @@ func TestPauseGateWaitersParked(t *testing.T) {
 				defer g.Stop()
 				parkWaiters(t, g, tc.alreadyParked)
 
-				ch := g.WaitersParked(tc.n)
-				var got closed
-				got.BeforeLater = isClosed(ch)
-				parkWaiters(t, g, tc.laterParked)
-				got.AfterLater = isClosed(ch)
+				chans := make([]<-chan struct{}, len(tc.thresholds))
+				for i, n := range tc.thresholds {
+					chans[i] = g.WaitersParked(n)
+				}
+				got := result{Closed: [][]bool{closedStates(chans)}, Pending: len(g.parked)}
+				for _, step := range tc.steps {
+					parkWaiters(t, g, step)
+					got.Closed = append(got.Closed, closedStates(chans))
+				}
 
 				if diff := cmp.Diff(tc.want, got); diff != "" {
-					t.Errorf("WaitersParked(%d) closed state diff (-want +got):\n%s", tc.n, diff)
+					t.Errorf("WaitersParked(%v) diff (-want +got):\n%s", tc.thresholds, diff)
 				}
 			})
 		})
@@ -453,11 +466,15 @@ func parkWaiters(t *testing.T, g *PauseGate, n int) {
 	synctest.Wait()
 }
 
-func isClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
+// closedStates reports, for each channel, whether it is closed.
+func closedStates(chans []<-chan struct{}) []bool {
+	got := make([]bool, len(chans))
+	for i, ch := range chans {
+		select {
+		case <-ch:
+			got[i] = true
+		default:
+		}
 	}
+	return got
 }
