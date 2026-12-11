@@ -36,18 +36,13 @@ type PauseGate struct {
 	resumeCh chan struct{}
 	drainCh  chan struct{}
 	waiters  int
-	parked   []parkedWatch
+	// parked holds the pending WaitersParked channel for each threshold.
+	parked map[int]chan struct{}
 
 	// waitHook, if non-nil, is invoked just before WaitIfPaused blocks on a
 	// paused gate. It lets tests synchronize on a caller actually reaching the
 	// blocked path; it is never set in production code.
 	waitHook func()
-}
-
-// parkedWatch is a pending WaitersParked channel, closed once n callers park.
-type parkedWatch struct {
-	n  int
-	ch chan struct{}
 }
 
 // NewPauseGate creates a new PauseGate in the unpaused state.
@@ -147,31 +142,35 @@ func (g *PauseGate) Waiters() int {
 // WaitersParked returns a channel that is closed once at least n callers are
 // parked in WaitIfPaused, so callers can select on it instead of polling
 // Waiters. The channel is already closed if n callers are parked or n <= 0.
+// Calls with the same pending n share one channel.
 func (g *PauseGate) WaitersParked(n int) <-chan struct{} {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	ch := make(chan struct{})
 	if g.waiters >= n {
+		ch := make(chan struct{})
 		close(ch)
 		return ch
 	}
-	g.parked = append(g.parked, parkedWatch{n: n, ch: ch})
+	if ch, ok := g.parked[n]; ok {
+		return ch
+	}
+	if g.parked == nil {
+		g.parked = make(map[int]chan struct{})
+	}
+	ch := make(chan struct{})
+	g.parked[n] = ch
 	return ch
 }
 
 // notifyParkedLocked closes every pending WaitersParked channel whose count
 // is reached. It must be called with g.mu held.
 func (g *PauseGate) notifyParkedLocked() {
-	pending := g.parked[:0]
-	for _, w := range g.parked {
-		if g.waiters >= w.n {
-			close(w.ch)
-			continue
+	for n, ch := range g.parked {
+		if g.waiters >= n {
+			close(ch)
+			delete(g.parked, n)
 		}
-		pending = append(pending, w)
 	}
-	clear(g.parked[len(pending):])
-	g.parked = pending
 }
 
 // WaitIfPaused returns ErrDraining if the gate is stopping. Otherwise, if the
