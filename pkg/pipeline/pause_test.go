@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -395,4 +396,85 @@ func TestPauseGate(t *testing.T) {
 			tc.run(t)
 		})
 	}
+}
+
+func TestPauseGateWaitersParked(t *testing.T) {
+	t.Parallel()
+
+	// result records, per threshold, whether its channel was closed right after
+	// registration and after each later parking step, plus the pending count.
+	type result struct {
+		Closed  [][]bool
+		Pending int
+	}
+	tests := []struct {
+		name          string
+		alreadyParked int
+		thresholds    []int
+		steps         []int
+		want          result
+	}{
+		{name: "already_parked", alreadyParked: 1, thresholds: []int{1}, want: result{Closed: [][]bool{{true}}}},
+		{name: "closes_when_first_waiter_parks", thresholds: []int{1}, steps: []int{1}, want: result{Closed: [][]bool{{false}, {true}}, Pending: 1}},
+		{name: "waits_for_second_waiter", alreadyParked: 1, thresholds: []int{2}, steps: []int{1}, want: result{Closed: [][]bool{{false}, {true}}, Pending: 1}},
+		{name: "stays_open_below_n", alreadyParked: 1, thresholds: []int{3}, steps: []int{1}, want: result{Closed: [][]bool{{false}, {false}}, Pending: 1}},
+		{name: "non_positive_n_closed_immediately", thresholds: []int{0}, want: result{Closed: [][]bool{{true}}}},
+		{
+			name:       "broadcasts_to_each_threshold",
+			thresholds: []int{2, 1, 2},
+			steps:      []int{1, 1},
+			want:       result{Closed: [][]bool{{false, false, false}, {false, true, false}, {true, true, true}}, Pending: 2},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				g := NewPauseGate()
+				g.Pause()
+				defer g.Stop()
+				parkWaiters(t, g, tc.alreadyParked)
+
+				chans := make([]<-chan struct{}, len(tc.thresholds))
+				for i, n := range tc.thresholds {
+					chans[i] = g.WaitersParked(n)
+				}
+				got := result{Closed: [][]bool{closedStates(chans)}, Pending: len(g.parked)}
+				for _, step := range tc.steps {
+					parkWaiters(t, g, step)
+					got.Closed = append(got.Closed, closedStates(chans))
+				}
+
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Errorf("WaitersParked(%v) diff (-want +got):\n%s", tc.thresholds, diff)
+				}
+			})
+		})
+	}
+}
+
+// parkWaiters starts n callers on the paused gate and waits until they block.
+func parkWaiters(t *testing.T, g *PauseGate, n int) {
+	t.Helper()
+	for range n {
+		go func() {
+			if err := g.WaitIfPaused(t.Context()); !errors.Is(err, ErrDraining) {
+				t.Errorf("WaitIfPaused() = %v, want ErrDraining", err)
+			}
+		}()
+	}
+	synctest.Wait()
+}
+
+// closedStates reports, for each channel, whether it is closed.
+func closedStates(chans []<-chan struct{}) []bool {
+	got := make([]bool, len(chans))
+	for i, ch := range chans {
+		select {
+		case <-ch:
+			got[i] = true
+		default:
+		}
+	}
+	return got
 }
