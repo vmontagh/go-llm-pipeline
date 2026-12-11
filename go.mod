@@ -1,6 +1,6 @@
 module github.com/vmontagh/go-llm-pipeline
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/cenkalti/backoff/v4 v4.3.0
@@ -9,7 +9,7 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/yuin/goldmark v1.8.7
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	google.golang.org/grpc v1.85.0
