@@ -36,11 +36,18 @@ type PauseGate struct {
 	resumeCh chan struct{}
 	drainCh  chan struct{}
 	waiters  int
+	parked   []parkedWatch
 
 	// waitHook, if non-nil, is invoked just before WaitIfPaused blocks on a
 	// paused gate. It lets tests synchronize on a caller actually reaching the
 	// blocked path; it is never set in production code.
 	waitHook func()
+}
+
+// parkedWatch is a pending WaitersParked channel, closed once n callers park.
+type parkedWatch struct {
+	n  int
+	ch chan struct{}
 }
 
 // NewPauseGate creates a new PauseGate in the unpaused state.
@@ -129,13 +136,42 @@ func (g *PauseGate) IsStopping() bool {
 
 // Waiters reports the number of callers parked in WaitIfPaused. A caller is
 // counted from just before it blocks until it returns, so a caller that has
-// just been released may remain counted briefly until it unwinds. This lets
-// tests wait until N callers are parked on the gate before calling Resume or
-// Stop, with no sleeps.
+// just been released may remain counted briefly until it unwinds. To wait for
+// callers to park, use WaitersParked.
 func (g *PauseGate) Waiters() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.waiters
+}
+
+// WaitersParked returns a channel that is closed once at least n callers are
+// parked in WaitIfPaused, so callers can select on it instead of polling
+// Waiters. The channel is already closed if n callers are parked or n <= 0.
+func (g *PauseGate) WaitersParked(n int) <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ch := make(chan struct{})
+	if g.waiters >= n {
+		close(ch)
+		return ch
+	}
+	g.parked = append(g.parked, parkedWatch{n: n, ch: ch})
+	return ch
+}
+
+// notifyParkedLocked closes every pending WaitersParked channel whose count
+// is reached. It must be called with g.mu held.
+func (g *PauseGate) notifyParkedLocked() {
+	pending := g.parked[:0]
+	for _, w := range g.parked {
+		if g.waiters >= w.n {
+			close(w.ch)
+			continue
+		}
+		pending = append(pending, w)
+	}
+	clear(g.parked[len(pending):])
+	g.parked = pending
 }
 
 // WaitIfPaused returns ErrDraining if the gate is stopping. Otherwise, if the
@@ -155,6 +191,7 @@ func (g *PauseGate) WaitIfPaused(ctx context.Context) error {
 	ch := g.resumeCh
 	hook := g.waitHook
 	g.waiters++
+	g.notifyParkedLocked()
 	g.mu.Unlock()
 
 	defer func() {
