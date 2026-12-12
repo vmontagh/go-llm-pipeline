@@ -1038,10 +1038,7 @@ func stringDecodesInto(elem reflect.Type, s string) bool {
 	if err != nil {
 		return false
 	}
-	body := make([]byte, 0, len(quoted)+7)
-	body = append(body, `{"v":`...)
-	body = append(body, quoted...)
-	body = append(body, '}')
+	body := append(append([]byte(`{"v":`), quoted...), '}')
 	return json.Unmarshal(body, reflect.New(holder).Interface()) == nil
 }
 
